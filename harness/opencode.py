@@ -255,6 +255,8 @@ def _executable_identity(path: Path) -> tuple[int, int, int, int]:
 
 
 class OpenCodeAdapter:
+    requires_worker_qualification = True
+
     def __init__(
         self,
         executable: str | Path = "opencode",

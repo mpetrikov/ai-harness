@@ -14,13 +14,22 @@ class Plan:
     groups: tuple[tuple[Stage, ...], ...]
     skipped: tuple[Stage, ...]
     workflow_contract: str | None = None
+    scope: tuple[str, ...] = ()
+
+
+def effective_scope(scope: Collection[str]) -> tuple[str, ...]:
+    if isinstance(scope, str) or any(not isinstance(flag, str) or flag not in SCOPE_FLAGS for flag in scope):
+        raise ValueError(f"Unknown scope flags: {scope!r}")
+    enabled = set(scope)
+    if "ui-design" in enabled:
+        enabled.add("frontend")
+    return tuple(flag for flag in SCOPE_FLAGS if flag in enabled)
 
 
 def build_plan(stages: Iterable[Stage], mode: str, scope: Collection[str] = ()) -> Plan:
     if mode not in MODES:
         raise ValueError(f"Unknown execution mode '{mode}'. Choose from {', '.join(MODES)}")
-    if unknown := set(scope).difference(SCOPE_FLAGS):
-        raise ValueError(f"Unknown scope flags: {', '.join(sorted(unknown))}")
+    scope = effective_scope(scope)
 
     stages = tuple(stages)
     declarations = {stage.workflow_contract for stage in stages if stage.workflow_contract is not None}
@@ -48,7 +57,7 @@ def build_plan(stages: Iterable[Stage], mode: str, scope: Collection[str] = ()) 
         sorter.done(*finished)
         ready.difference_update(finished)
 
-    return Plan(tuple(groups), tuple(skipped), next(iter(declarations), None))
+    return Plan(tuple(groups), tuple(skipped), next(iter(declarations), None), scope)
 
 
 def _parallel_group(candidates: Iterable[Stage]) -> tuple[Stage, ...]:

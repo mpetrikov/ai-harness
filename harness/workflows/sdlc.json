@@ -110,6 +110,7 @@
     {
       "id": "integration",
       "type": "deterministic_gate",
+      "check_id": "integration",
       "applies_when_any": [],
       "dependencies": ["planning"],
       "conditional_dependencies": {
@@ -180,6 +181,7 @@
     {
       "id": "quality-gate",
       "type": "deterministic_gate",
+      "check_id": "quality-gate",
       "applies_when_any": [],
       "dependencies": ["integration", "testing", "code-review"],
       "conditional_dependencies": {

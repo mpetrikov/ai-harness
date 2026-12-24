@@ -59,8 +59,7 @@ def review_destinations(run: "RunSnapshot", stage: "PlannedStage", *, fresh: boo
     paths = {}
     for name in stage.outputs:
         binding = artifact_binding(run, name)
-        if binding.kind != "files" or len(binding.paths) != 1 or binding.reuse_original:
-            raise ArtifactError(f"Bind review output {name!r} to one generated file")
+        binding.require_generated_file(name)
         [raw] = binding.paths
         relative = Path(raw)
         [path] = binding.resolve(root, name)

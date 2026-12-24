@@ -89,9 +89,9 @@ Implemented and independently reviewed. [Astra Stage 9](../openspec/changes/arch
   ownership) remain deferred. Canonical OpenSpec lifecycle integration
   remains unverified.
 
-- [ ] [Supervised retries and feedback loops](../openspec/changes/add-supervised-retries-and-feedback-loops/proposal.md). Human architecture approval granted for Revision 4. Architecture complete with all 18 implementation tasks open.
-  - [ ] Validate scoped plan admission and derive authority from the current canonical SQLite schema.
-    Stage 1 acceptance requires independent review of SQLite WAL recovery and both paired acceptance scenarios.
+- [ ] [Supervised retries and feedback loops](../openspec/changes/add-supervised-retries-and-feedback-loops/proposal.md). Human architecture approval granted for Revision 4. Stage 1 passed independent acceptance with 2 of 18 tasks complete.
+  - [x] [Independent Stage 1 acceptance](../openspec/changes/add-supervised-retries-and-feedback-loops/review-stage-1-followup.md). The review accepted tasks 1.1 and 1.2, closed F1-F3, and confirmed the WAL checkpoint PASS.
+    Focused follow-up passed 10 of 10 tests. The review accepted the full offline suite result of 171 of 171 tests and strict OpenSpec validation of 5 of 5 items.
   - [ ] Qualify restricted workers and seal attempt-specific production evidence.
     Worker isolation qualification is mandatory before live dispatch.
   - [ ] Add effect holds, bounded technical retry and explicit recovery.

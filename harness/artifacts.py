@@ -36,6 +36,10 @@ class ArtifactBinding:
                     return cls("files", tuple(paths), reuse)
         raise ArtifactError(f"Artifact {artifact!r} has a missing or invalid binding")
 
+    def require_generated_file(self, artifact: str) -> None:
+        if self.kind != "files" or len(self.paths) != 1 or self.reuse_original:
+            raise ArtifactError(f"Bind review output {artifact!r} to one generated file")
+
     def resolve(self, root: Path, artifact: str) -> tuple[Path, ...]:
         resolved = []
         for name in self.paths:

@@ -11,7 +11,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from harness.__main__ import main
-from harness.artifacts import capture_files, publish_file
+from harness.artifacts import publish_file
 from harness.checks import SDLC_CHECKS
 from harness.execution import ExecutionResult, ExecutionStatus
 from harness.orchestration import AdvanceStatus, SequentialOrchestrator, decide_approval, inspect_approval
@@ -19,6 +19,7 @@ from harness.planning import build_plan
 from harness.run_state import ProjectBusyError, RunStateError, RunStore, StageStatus
 from harness.tests.test_orchestration import files, plan, stage
 from harness.workflow import load_workflow
+from .state_fixtures import writer_ownership
 
 
 @unittest.skipUnless(os.name == "posix", "approval requires POSIX project locks")
@@ -270,8 +271,8 @@ class ApprovalTests(unittest.TestCase):
         with closing(sqlite3.connect(self.store.database_path)) as reader:
             def hold_read_lock(path, content):
                 publish_file(path, content)
-                reader.execute("BEGIN")
-                reader.execute("SELECT * FROM stages").fetchall()
+                reader.execute("BEGIN IMMEDIATE")
+                reader.execute("SELECT * FROM history").fetchall()
 
             with patch("harness.run_state.publish_file", side_effect=hold_read_lock):
                 with self.assertRaisesRegex(RunStateError, "database is locked"):
@@ -320,7 +321,7 @@ class ApprovalTests(unittest.TestCase):
                 decide_approval(self.store, run.id, "review-gate", approved=True, review_id=review.review_id)
         self.assertEqual(self.store.inspect(run.id), run)
 
-    def test_full_sdlc_with_offline_recovery_and_original_handoffs(self):
+    def test_full_sdlc_with_offline_original_handoffs(self):
         def git(*args):
             return subprocess.run(
                 ["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
@@ -347,7 +348,8 @@ class ApprovalTests(unittest.TestCase):
         (self.root / "records").mkdir()
         for name in ("change-request", "design-system", "test-environment"):
             (self.root / bindings[name]["paths"][0]).write_text(f"Original {name}", encoding="utf-8")
-        run = self.store.create(sequential, artifact_mapping=bindings, change_refs=("openspec/changes/example",))
+        run = self.store.create(sequential, artifact_mapping=bindings, change_refs=("openspec/changes/example",),
+                                ownership=writer_ownership(sequential))
         calls = []
         reports = {
             "testing": "test-results",
@@ -414,27 +416,14 @@ class ApprovalTests(unittest.TestCase):
                 [path] = paths
                 if artifact != reports.get(name):
                     (request.cwd / path).write_text(f"Original {artifact}", encoding="utf-8")
-            if name == "requirements":
-                raise KeyboardInterrupt
             return ExecutionResult(ExecutionStatus.SUCCESS, 0.1, text="Summary from the fake worker")
 
         self.adapter.execute.side_effect = execute
         runner = SequentialOrchestrator(self.store, self.adapter, checks=SDLC_CHECKS)
-        with self.assertRaises(KeyboardInterrupt):
-            runner.advance(run.id)
-
+        self.assertIs(runner.advance(run.id).status, AdvanceStatus.COMPLETED)
         store = RunStore(self.root)
         runner = SequentialOrchestrator(store, self.adapter, checks=SDLC_CHECKS)
-        self.assertIs(runner.advance(run.id).status, AdvanceStatus.INTERRUPTED)
         attempt = store.inspect(run.id).stages["requirements"]
-        recovered = {}
-        for name in stages[0].outputs:
-            [path] = bindings[name]["paths"]
-            evidence = capture_files(self.root, name, (self.root / path,))
-            recovered[name] = {"kind": evidence.kind, "files": evidence.files, "revision": evidence.revision}
-        store.resolve_interrupted(run.id, "requirements", attempt_id=attempt.attempt_id, operator=self.operator,
-                                  prior_work_stopped=True, evidence={"artifacts": recovered})
-        self.assertEqual(calls, ["requirements"])
 
         reviewed = []
         for item in stages[1:]:
@@ -444,6 +433,14 @@ class ApprovalTests(unittest.TestCase):
                     git("commit", "-qm", "Integrated fixture")
                     integrated = git("rev-parse", "HEAD")
                     self.assertEqual(git("status", "--porcelain=v1", "--untracked-files=all"), "")
+                    ready = store.inspect(run.id)
+                    substitute = Mock()
+                    for checks in ({}, {"integration": substitute}):
+                        denied = SequentialOrchestrator(store, self.adapter, checks=checks).advance(run.id)
+                        self.assertIs(denied.status, AdvanceStatus.BLOCKED)
+                        self.assertEqual(denied.stage_id, "integration")
+                        self.assertEqual(store.inspect(run.id), ready)
+                    substitute.assert_not_called()
                 before = len(calls)
                 result = runner.advance(run.id)
                 self.assertEqual(result.stage_id, item.id)

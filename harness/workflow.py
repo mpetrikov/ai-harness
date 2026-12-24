@@ -30,6 +30,7 @@ class Stage:
     modifies_source: bool
     output_contract: str | None = None
     workflow_contract: str | None = None
+    check_id: str | None = None
 
     def applies_to(self, scope: Collection[str]) -> bool:
         return not self.applies_when_any or any(flag in scope for flag in self.applies_when_any)
@@ -142,7 +143,11 @@ def _parse_stage(raw: object, roles: Collection[str], workflow_contract: str | N
         modifies_source=modifies_source,
         output_contract=raw.get("output_contract"),
         workflow_contract=workflow_contract,
+        check_id=raw.get("check_id"),
     )
+    if stage.check_id is not None and (stage.kind != "deterministic_gate" or
+                                       not isinstance(stage.check_id, str) or not stage.check_id.strip()):
+        raise ValueError(f"{label} has an invalid check ID")
     validate_output_contract(stage.id, stage.kind, stage.role, stage.outputs, modifies_source, stage.output_contract)
     return stage
 

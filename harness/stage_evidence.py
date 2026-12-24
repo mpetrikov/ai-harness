@@ -64,6 +64,8 @@ def resolve_inputs(
     for name in stage.required_artifacts:
         binding = artifact_binding(run, name)
         saved = _input_evidence(run, name)
+        if name == "source-baseline" and run.baseline is not None:
+            saved = asdict(ArtifactEvidence("revision", revision=run.baseline))
         if binding.kind == "files":
             current = capture_files(run.project_root, name, binding.resolve(run.project_root, name))
         else:

@@ -6,12 +6,21 @@ Human architecture approval for Revision 4 is recorded in the [review response](
 
 Dependency is architecture approval. Accept when the same validated current contract governs create and reload. Review malformed-plan refusals, SQLite admission, and history derivation before enabling lifecycle mutation.
 
-- [ ] 1.1 Validate effective scope, exact stage and role kinds, unique producers, approvals, artifact edges, controlled reviews, trusted check identities, ordering, routes and persisted limits at shared create and reload. Exercise both scope matrices, generic control tests, direct early Release before Testing, a cleared reviewer contract, substituted checks, skipped applicable review and reserved-marker relabeling. Exercise standalone Release with an explicit generic declaration and missing dependencies at create and reload. Vary the Release stage ID, role and authority artifacts independently and include skipped stages and conditional inputs. Verify baseline and ownership authority are retained in the plan. Verify zero writes and adapter calls on refusal.
-- [ ] 1.2 Replace current state with one explicit schema at the canonical path and derive authority from fixed plan and typed records. Exercise version refusal with unchanged DB and sidecars, missing and ambiguous state, lock aliases, crash reload, linear iterations, one slot, illegal predecessors and claims, overlapping attempts, foreign or future records, incompatible outcomes and post-terminal starts. Compare exact file names and bytes for an unsupported WAL-mode database with absent sidecars and with existing recovery files. Include ambiguous effective version refusal and verify both paths leave the originals untouched. Verify holds and whole-history approval use.
+- [x] 1.1 Validate effective scope, exact stage and role kinds, unique producers, approvals, artifact edges, controlled reviews, trusted check identities, ordering, routes and persisted limits at shared create and reload. Exercise both scope matrices, generic control tests, direct early Release before Testing, a cleared reviewer contract, substituted checks, skipped applicable review and reserved-marker relabeling. Exercise standalone Release with an explicit generic declaration and missing dependencies at create and reload. Vary the Release stage ID, role and authority artifacts independently and include skipped stages and conditional inputs. Verify baseline and ownership authority are retained in the plan. Verify zero writes and adapter calls on refusal.
+- [x] 1.2 Replace current state with one explicit schema at the canonical path and derive authority from fixed plan and typed records. Exercise version refusal with unchanged DB and sidecars, missing and ambiguous state, lock aliases, crash reload, linear iterations, one slot, illegal predecessors and claims, overlapping attempts, foreign or future records, incompatible outcomes and post-terminal starts. Compare exact file names and bytes for an unsupported WAL-mode database with absent sidecars and with existing recovery files. Include ambiguous effective version refusal and verify both paths leave the originals untouched. Verify holds and whole-history approval use.
   - Recover a current store after a process exits abruptly following a committed hold with no checkpoint. Require a nonempty WAL and absent SHM at admission. Verify reload succeeds, the hold is recovered, and the hold itself blocks dispatch.
   - Checkpoint a supported main header, then commit an unsupported `user_version` only to WAL and leave SHM absent. Verify admission reports the WAL version before any SQLite open on the original. Compare directory entries and file bytes and verify zero dispatch.
   - Verify uninterrupted exclusive lock coverage across preflight and original recovery. Exercise competing access through a root alias and refusal on source replacement or an unverifiable recovery set.
-  - After Stage 1 implementation, independently review the WAL preflight and recovery code and both paired acceptance results. This checkpoint is required to accept Stage 1.
+  - After Stage 1 implementation, independently review the WAL preflight and recovery code and both paired acceptance results. The independent review passed the WAL checkpoint and requested three fixes before Stage 1 acceptance.
+
+Stage 1 implementation uses SQLite schema 3 at the canonical project path.
+The offline acceptance tests recovered an uncheckpointed hold without SHM
+and refused a WAL-only unsupported version with the original files intact.
+The [independent follow-up](review-stage-1-followup.md) passed and accepted
+tasks 1.1 and 1.2. It closed [F1-F3](review-stage-1.md#findings) and confirmed
+the WAL checkpoint PASS. The focused follow-up passed 10 of 10 tests.
+The review accepted the full offline suite result of 171 of 171 tests and
+strict OpenSpec validation of 5 of 5 items.
 
 ## 2. Worker boundary and trusted production
 

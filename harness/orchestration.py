@@ -24,7 +24,7 @@ from .run_state import (
     review_approval,
 )
 from .stage_evidence import REPORTS, artifact_binding, report_template
-from .workflow import REVIEW_RESPONSE
+from .workflow import REVIEW_RESPONSE, SDLC_CONTRACT
 
 
 class AdvanceStatus(StrEnum):
@@ -117,15 +117,24 @@ class SequentialOrchestrator:
             reason = record.evidence.get("diagnostics", "")
             return AdvanceResult(AdvanceStatus.BLOCKED, stage.id, record.attempt_id,
                                  f"Previous attempt is {record.status}. {reason}".rstrip())
-        handler = self.checks.get(stage.id) if stage.kind == "deterministic_gate" else None
-        if stage.kind == "deterministic_gate" and handler is None:
-            return AdvanceResult(AdvanceStatus.BLOCKED, stage.id, diagnostics="No trusted check handler configured")
+        handler = self.checks.get(stage.check_id or stage.id) if stage.kind == "deterministic_gate" else None
+        if stage.kind == "deterministic_gate":
+            if handler is None:
+                return AdvanceResult(AdvanceStatus.BLOCKED, stage.id, diagnostics="No trusted check handler configured")
+            if run.workflow_contract == SDLC_CONTRACT:
+                from .checks import trusted_sdlc_check
+
+                if handler is not trusted_sdlc_check(stage.check_id):
+                    return AdvanceResult(AdvanceStatus.BLOCKED, stage.id, diagnostics="Substituted SDLC check handler")
 
         if stage.kind == "agent" and isinstance(self.adapter, AdapterTimeoutValidation):
             try:
                 self.adapter.validate_timeout(timeout)
             except ValueError as exc:
                 return AdvanceResult(AdvanceStatus.BLOCKED, stage.id, diagnostics=str(exc))
+
+        if stage.kind == "agent" and getattr(type(self.adapter), "requires_worker_qualification", False) is True:
+            return AdvanceResult(AdvanceStatus.BLOCKED, stage.id, diagnostics="Restricted worker qualification is required")
 
         try:
             if stage.kind == "approval":

@@ -19,15 +19,17 @@ from harness.opencode import OpenCodeAdapter
 from harness.orchestration import (
     AdvanceStatus, CheckResult, SequentialOrchestrator, decide_approval, inspect_approval,
 )
-from harness.planning import Plan
+from harness.planning import Plan, build_plan
 from harness.run_state import RunExecution, RunStateError, RunStore, StageStatus
-from harness.workflow import Stage
+from harness.workflow import Stage, load_workflow
+
+from .state_fixtures import bindings, component_run, init_git, replace_record
 
 from .test_opencode import completed, records, text_event
 
 
 def stage(name, kind="agent", *, inputs=(), outputs=(), dependencies=()):
-    return Stage(name, kind, "architect" if kind == "agent" else None, (), dependencies, {}, inputs, outputs, False)
+    return Stage(name, kind, "fixture-author" if kind == "agent" else None, (), dependencies, {}, inputs, outputs, False)
 
 
 def plan(*stages):
@@ -62,7 +64,7 @@ class OrchestrationTests(unittest.TestCase):
         def produce(request):
             self.assertIs(self.store.inspect(run.id).stages["first"].status, StageStatus.IN_PROGRESS)
             self.assertEqual(request.cwd, self.root)
-            self.assertEqual(request.role, "architect")
+            self.assertEqual(request.role, "fixture-author")
             self.assertIn("original.txt", request.prompt)
             (request.cwd / "draft.txt").write_text("Original draft")
             return ExecutionResult(ExecutionStatus.SUCCESS, 0.1, text="A summary")
@@ -88,16 +90,17 @@ class OrchestrationTests(unittest.TestCase):
             (ExecutionStatus.TIMEOUT, AdvanceStatus.TIMED_OUT, StageStatus.TIMED_OUT),
         ):
             with self.subTest(backend=backend):
-                run = self.create(stage("first"), stage("second", dependencies=("first",)))
+                store = RunStore(Path(self.enterContext(tempfile.TemporaryDirectory())))
+                run = store.create(plan(stage("first"), stage("second", dependencies=("first",))), artifact_mapping={})
                 self.adapter.reset_mock()
                 self.adapter.execute.return_value = ExecutionResult(backend, 1, diagnostics="fixture")
-                runner = SequentialOrchestrator(self.store, self.adapter)
+                runner = SequentialOrchestrator(store, self.adapter)
                 result = runner.advance(run.id)
                 self.assertIs(result.status, expected)
-                state = self.store.inspect(run.id).stages["first"]
+                state = store.inspect(run.id).stages["first"]
                 self.assertIs(state.status, stored)
                 self.assertEqual(state.evidence["execution"]["status"], backend.value)
-                self.assertIs(runner.advance(run.id).status, AdvanceStatus.BLOCKED)
+                self.assertIs(runner.advance(run.id).status, AdvanceStatus.INTERRUPTED)
                 self.adapter.execute.assert_called_once()
 
     def test_successful_adapter_with_missing_outputs_saves_completion_failure(self):
@@ -105,18 +108,18 @@ class OrchestrationTests(unittest.TestCase):
                           mapping={"draft": files("draft.md")})
         runner = SequentialOrchestrator(self.store, self.adapter)
         self.assertIs(runner.advance(run.id).status, AdvanceStatus.BLOCKED)
-        saved = RunStore(self.root).inspect(run.id).stages["first"]
+        saved = self.store.inspect(run.id).stages["first"]
         self.assertIs(saved.status, StageStatus.FAILED)
-        self.assertEqual(saved.evidence["execution"]["status"], "success")
         self.assertIn("draft", saved.evidence["completion_error"])
-        self.assertIs(runner.advance(run.id).status, AdvanceStatus.BLOCKED)
-        legacy = dict(saved.evidence)
-        del legacy["completion_error"]
-        with closing(sqlite3.connect(self.store.database_path)) as db, db:
-            db.execute("UPDATE stages SET evidence = ? WHERE run_id = ? AND stage_id = 'first'",
-                       (json.dumps(legacy), run.id))
-        self.assertEqual(self.store.inspect(run.id).stages["first"].evidence, legacy)
-        self.assertIs(runner.advance(run.id).status, AdvanceStatus.BLOCKED)
+        self.assertIs(runner.advance(run.id).status, AdvanceStatus.INTERRUPTED)
+
+        def missing_completion_error(payload):
+            del payload["evidence"]["completion_error"]
+            return payload
+
+        replace_record(self.store, run.id, "first", "attempt_outcome", missing_completion_error)
+        with self.assertRaisesRegex(RunStateError, "conflicts with"):
+            self.store.inspect(run.id)
         self.adapter.execute.assert_called_once()
 
     def test_malformed_backend_result_keeps_attempt_unresolved_without_retry(self):
@@ -126,17 +129,18 @@ class OrchestrationTests(unittest.TestCase):
             SimpleNamespace(status=ExecutionStatus.SUCCESS, duration_seconds=1),
         ):
             with self.subTest(result=result):
-                run = self.create(stage("first"), stage("next", dependencies=("first",)))
+                store = RunStore(Path(self.enterContext(tempfile.TemporaryDirectory())))
+                run = store.create(plan(stage("first"), stage("next", dependencies=("first",))), artifact_mapping={})
                 self.adapter.reset_mock()
                 self.adapter.execute.return_value = result
-                runner = SequentialOrchestrator(self.store, self.adapter)
+                runner = SequentialOrchestrator(store, self.adapter)
                 self.assertIs(runner.advance(run.id).status, AdvanceStatus.INTERRUPTED)
-                saved = self.store.inspect(run.id).stages["first"]
+                saved = store.inspect(run.id).stages["first"]
                 self.assertIs(saved.status, StageStatus.IN_PROGRESS)
                 self.assertNotIn("execution", saved.evidence)
                 self.assertIs(runner.advance(run.id).status, AdvanceStatus.INTERRUPTED)
                 self.adapter.execute.assert_called_once()
-                self.store.resolve_interrupted(run.id, "first", attempt_id=saved.attempt_id, operator="operator",
+                store.resolve_interrupted(run.id, "first", attempt_id=saved.attempt_id, operator="operator",
                                                prior_work_stopped=True, stop_run=True)
 
     def test_opencode_timeout_validation_leaves_saved_run_ready_for_explicit_advance(self):
@@ -157,12 +161,12 @@ class OrchestrationTests(unittest.TestCase):
             which.assert_not_called()
             process.assert_not_called()
 
-            accepted = runner.advance(run.id, timeout_seconds=86_400)
-            self.assertIs(accepted.status, AdvanceStatus.COMPLETED, accepted.diagnostics)
-            self.assertEqual(self.store.inspect(run.id).stages["first"].attempt_id, accepted.attempt_id)
-
-        self.assertEqual([call.args[0][1:3] for call in process.call_args_list],
-                         [["agent", "list"], ["run", "--agent=architect"]])
+            blocked = runner.advance(run.id, timeout_seconds=86_400)
+            self.assertIs(blocked.status, AdvanceStatus.BLOCKED)
+            self.assertIn("Restricted worker qualification", blocked.diagnostics)
+            self.assertEqual(self.store.inspect(run.id), run)
+            which.assert_not_called()
+            process.assert_not_called()
 
     def test_adapter_without_timeout_validation_has_no_opencode_limit(self):
         run = self.create(stage("first"))
@@ -229,12 +233,7 @@ class OrchestrationTests(unittest.TestCase):
         output.write_text("Different draft", encoding="utf-8")
         assert_blocked(valid)
         output.write_text("Draft", encoding="utf-8")
-        recovered = recover(valid).stages["first"]
-        self.assertIs(recovered.status, StageStatus.SUCCEEDED)
-        self.assertEqual(recovered.attempt_id, interrupted.attempt_id)
-        self.adapter.execute.assert_called_once()
-        self.adapter.execute.side_effect = None
-        self.assertEqual(runner.advance(run.id).stage_id, "next")
+        assert_blocked(valid)
 
     def test_recovery_requires_a_saved_trusted_gate_pass_and_rechecks_its_artifacts(self):
         check = stage("gate", "deterministic_gate", outputs=("report",))
@@ -284,61 +283,6 @@ class OrchestrationTests(unittest.TestCase):
         handler.assert_called_once()
         self.adapter.execute.assert_not_called()
 
-    def save_legacy_gate_pass(self, run, *, completed):
-        """Restore the gate evidence and status written by revision 1291a1e."""
-        with self.store.execution(run.id) as execution:
-            attempt_id = execution.start("gate")
-        evidence = {"inputs": {}, "starting_outputs": {}, "gate_pass": {
-            "attempt_id": attempt_id, "artifacts": {},
-        }}
-        if completed:
-            evidence.update(diagnostics="", artifacts={})
-        with closing(sqlite3.connect(self.store.database_path)) as db, db:
-            db.execute("UPDATE stages SET status = ?, evidence = ? WHERE run_id = ? AND stage_id = 'gate'",
-                       ("succeeded" if completed else "in_progress", json.dumps(evidence), run.id))
-        return attempt_id, evidence
-
-    def test_completed_legacy_pass_is_inspectable_but_cannot_authorize_work(self):
-        gate = stage("gate", "deterministic_gate")
-        agent = stage("next", dependencies=("gate",))
-        approval = stage("approval", "approval", outputs=("receipt",), dependencies=("gate",))
-        for following in ((), (agent,), (approval,)):
-            with self.subTest(following=following):
-                run = self.create(gate, *following, mapping={"receipt": files("receipt.json")})
-                _, evidence = self.save_legacy_gate_pass(run, completed=True)
-                store = RunStore(self.root)
-                runner = SequentialOrchestrator(store, self.adapter)
-                before = store.inspect(run.id)
-                self.assertEqual(before.stages["gate"].evidence, evidence)
-                result = runner.advance(run.id)
-                self.assertIs(result.status, AdvanceStatus.BLOCKED)
-                self.assertIn("unverifiable legacy pass", result.diagnostics)
-                if following == (approval,):
-                    with self.assertRaisesRegex(ArtifactError, "unverifiable legacy pass"):
-                        inspect_approval(store, run.id, "approval")
-                    with self.assertRaisesRegex(ArtifactError, "unverifiable legacy pass"):
-                        decide_approval(store, run.id, "approval", approved=True, review_id="previous-review-id")
-                    self.assertFalse((self.root / "receipt.json").exists())
-                self.assertEqual(store.inspect(run.id), before)
-        self.adapter.execute.assert_not_called()
-
-    def test_interrupted_legacy_pass_is_inspectable_but_cannot_recover(self):
-        run = self.create(stage("gate", "deterministic_gate"), stage("next", dependencies=("gate",)))
-        attempt_id, evidence = self.save_legacy_gate_pass(run, completed=False)
-        store = RunStore(self.root)
-        before = store.inspect(run.id)
-        self.assertEqual(before.stages["gate"].evidence, evidence)
-        resolution = {"attempt_id": attempt_id, "operator": "operator", "prior_work_stopped": True}
-        with self.assertRaisesRegex(RunStateError, "unverifiable legacy pass"):
-            store.resolve_interrupted(run.id, "gate", **resolution, evidence={"artifacts": {}})
-        self.assertEqual(store.inspect(run.id), before)
-        runner = SequentialOrchestrator(store, self.adapter)
-        self.assertIs(runner.advance(run.id).status, AdvanceStatus.INTERRUPTED)
-        stopped = store.resolve_interrupted(run.id, "gate", **resolution, stop_run=True)
-        self.assertIs(stopped.stages["gate"].status, StageStatus.STOPPED)
-        self.assertEqual(stopped.stages["gate"].evidence, evidence)
-        self.adapter.execute.assert_not_called()
-
     def test_current_gate_pass_survives_reopen_and_authorizes_completion(self):
         run = self.create(stage("gate", "deterministic_gate"), stage("next", dependencies=("gate",)))
         handler = Mock(return_value=CheckResult(True))
@@ -354,12 +298,13 @@ class OrchestrationTests(unittest.TestCase):
 
     def test_unknown_or_malformed_gate_evidence_version_is_rejected_on_reopen(self):
         run = self.create(stage("gate", "deterministic_gate"))
-        _, evidence = self.save_legacy_gate_pass(run, completed=True)
+        with self.store.execution(run.id) as execution:
+            execution.start("gate")
+            execution._record_gate_pass({})
         for version in (True, "1", 1.0, None, 2):
             with self.subTest(version=version):
-                evidence["gate_pass"]["version"] = version
-                with closing(sqlite3.connect(self.store.database_path)) as db, db:
-                    db.execute("UPDATE stages SET evidence = ? WHERE run_id = ?", (json.dumps(evidence), run.id))
+                replace_record(self.store, run.id, "gate", "gate_pass",
+                               lambda payload: {**payload, "version": version})
                 with self.assertRaisesRegex(RunStateError, "Unsupported gate pass evidence format"):
                     RunStore(self.root).inspect(run.id)
 
@@ -417,8 +362,8 @@ class OrchestrationTests(unittest.TestCase):
         run = self.create(stage("first"))
         with closing(sqlite3.connect(self.store.database_path)) as reader:
             def hold_read_transaction(request):
-                reader.execute("BEGIN")
-                reader.execute("SELECT status FROM stages").fetchone()
+                reader.execute("BEGIN IMMEDIATE")
+                reader.execute("SELECT kind FROM history").fetchone()
                 return ExecutionResult(ExecutionStatus.SUCCESS, 0.1)
 
             self.adapter.execute.side_effect = hold_read_transaction
@@ -445,6 +390,10 @@ class OrchestrationTests(unittest.TestCase):
         (self.root / "link").symlink_to(self.temporary / "outside.txt")
         for value in (None, files("missing"), files("../outside.txt"), files("link"), files(".harness/runs.sqlite3")):
             with self.subTest(binding=value):
+                if value != files("missing"):
+                    with self.assertRaisesRegex(RunStateError, "source"):
+                        self.create(stage("first", inputs=("source",)), mapping={"source": value})
+                    continue
                 run = self.create(stage("first", inputs=("source",)), mapping={"source": value})
                 result = SequentialOrchestrator(self.store, self.adapter).advance(run.id)
                 self.assertIs(result.status, AdvanceStatus.BLOCKED)
@@ -461,7 +410,7 @@ class OrchestrationTests(unittest.TestCase):
         record = self.store.inspect(run.id).stages["first"]
         self.assertIs(record.status, StageStatus.FAILED)
         self.assertEqual(record.evidence["execution"]["text"], "Agent summary")
-        self.assertEqual(runner.advance(run.id).stage_id, "first")
+        self.assertIs(runner.advance(run.id).status, AdvanceStatus.INTERRUPTED)
         self.adapter.execute.assert_called_once()
 
     def test_agent_cannot_produce_trusted_revision_evidence(self):
@@ -539,11 +488,10 @@ class OrchestrationTests(unittest.TestCase):
         source.write_text("initial")
         self.git("add", ".gitignore", "example.txt")
         self.git("commit", "-qm", "Initial fixture")
-        run = self.create(
+        run = component_run(self, self.store, (
             stage("integration", "deterministic_gate", inputs=("source-baseline",), outputs=("integrated-revision",)),
             stage("review", inputs=("integrated-revision",), dependencies=("integration",)),
-            mapping={name: {"kind": "revision"} for name in ("source-baseline", "integrated-revision")},
-        )
+        ), {name: {"kind": "revision"} for name in ("source-baseline", "integrated-revision")})
         runner = SequentialOrchestrator(self.store, self.adapter, checks=SDLC_CHECKS)
         self.assertIs(runner.advance(run.id).status, AdvanceStatus.COMPLETED)
         revision = self.git("rev-parse", "HEAD")
@@ -566,8 +514,10 @@ class OrchestrationTests(unittest.TestCase):
         return status, stdout.getvalue().strip()
 
     def test_operator_cli_creates_inspects_and_advances_once_with_fake_adapter(self):
+        init_git(self.root)
         manifest = self.root / "bindings.json"
         manifest.write_text(json.dumps({
+            **bindings(build_plan(load_workflow(), "opencode")),
             "change-request": files("request.md"), "proposal": files("proposal.md"),
             "specifications": files("spec.md"), "acceptance-criteria": files("criteria.md"),
         }))

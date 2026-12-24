@@ -32,6 +32,8 @@ def main(argv: list[str] | None = None) -> int:
     create = run_commands.add_parser("create", help="save a sequential plan")
     create.add_argument("--project-root", required=True, type=Path)
     create.add_argument("--artifact-map", required=True, type=Path)
+    create.add_argument("--ownership", type=Path, help="JSON ownership declarations for applicable writers")
+    create.add_argument("--baseline", help="approved original commit (defaults to current HEAD)")
     create.add_argument("--change-ref", action="append", default=[])
     _add_scope_flags(create)
     inspect = run_commands.add_parser("inspect", help="read saved run state")
@@ -79,7 +81,11 @@ def _run_command(args: argparse.Namespace) -> int:
     if args.run_command == "create":
         plan = build_plan(load_workflow(), "opencode", args.scope or ())
         mapping = _read_mapping(args.artifact_map, store.project_root, plan)
-        run = store.create(plan, artifact_mapping=mapping, change_refs=args.change_ref)
+        ownership = json.loads(args.ownership.read_text(encoding="utf-8")) if args.ownership else {}
+        if not isinstance(ownership, dict):
+            raise ValueError("Ownership declarations must be a JSON object")
+        run = store.create(plan, artifact_mapping=mapping, change_refs=args.change_ref,
+                           ownership=ownership, baseline=args.baseline)
         print(run.id)
         return 0
     if args.run_command == "inspect":

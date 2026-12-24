@@ -2,11 +2,9 @@ import json
 import os
 import re
 import shutil
-import sqlite3
 import subprocess
 import tempfile
 import unittest
-from contextlib import closing
 from dataclasses import asdict, replace
 from fnmatch import fnmatchcase
 from pathlib import Path
@@ -21,6 +19,7 @@ from harness.run_state import RunExecution, RunStateError, RunStore, StageStatus
 from harness.workflow import REVIEW_RESPONSE, REVIEW_STAGES, load_workflow
 
 from .test_orchestration import files, plan, stage
+from .state_fixtures import component_run, tamper
 
 
 REVIEWERS = tuple(sorted(REVIEW_STAGES))
@@ -77,12 +76,13 @@ class ReviewerPublicationTests(unittest.TestCase):
             stages.append(stage("quality-gate", "deterministic_gate", inputs=("integrated-revision", *reports),
                                 outputs=("quality-gate-evidence",), dependencies=("testing", *names)))
             mapping["quality-gate-evidence"] = files("records/quality.json")
-        stages.append(stage("next", dependencies=(stages[-1].id,)))
+        extra = ("another-review-result",) if bindings and "another-review-result" in bindings else ()
+        stages.append(stage("next", dependencies=(stages[-1].id,), outputs=extra))
         return plan(*stages), {**mapping, **(bindings or {})}
 
     def create(self, *names, **options):
         review_plan, mapping = self.review_plan(*names, **options)
-        run = self.store.create(review_plan, artifact_mapping=mapping)
+        run = component_run(self, self.store, [group[0] for group in review_plan.groups], mapping)
         result = self.runner.advance(run.id)
         self.assertEqual((result.status, result.stage_id), (AdvanceStatus.COMPLETED, "integration"), result)
         self.adapter.reset_mock(side_effect=True)
@@ -173,6 +173,7 @@ class ReviewerPublicationTests(unittest.TestCase):
                 })
             for problem, alter in malformed.items():
                 with self.subTest(role=name, problem=problem):
+                    self.setUp()
                     run = self.create(name)
                     self.adapter.execute.side_effect = lambda request: self.response(run, name, request, alter=alter)
                     self.assertIs(self.runner.advance(run.id).status, AdvanceStatus.FAILED)
@@ -181,20 +182,22 @@ class ReviewerPublicationTests(unittest.TestCase):
                     self.assertIs(saved.stages["next"].status, StageStatus.PENDING)
                     self.assertFalse(self.output(run, findings).exists())
                     self.assertFalse(self.output(run, result).exists())
-                    self.assertIs(self.runner.advance(run.id).status, AdvanceStatus.BLOCKED)
+                    self.assertIs(self.runner.advance(run.id).status, AdvanceStatus.INTERRUPTED)
                     self.adapter.execute.assert_called_once()
 
     def test_protected_or_aliased_mappings_are_rejected_before_dispatch_for_each_role(self):
-        records = self.root / "records"
-        records.mkdir()
-        (records / "occupied.md").write_text(FINDINGS)
-        (records / "approved-link").symlink_to(self.root / "approved.md")
-        (records / "dangling").symlink_to(records / "missing")
-        (records / "nested-link").symlink_to(records, target_is_directory=True)
-        (records / "outside-link").symlink_to(self.root.parent, target_is_directory=True)
-        os.link(self.root / "test_source.py", records / "test-link")
-        foreign = "records/other-review.json"
         for name in REVIEWERS:
+            self.setUp()
+            records = self.root / "records"
+            records.mkdir()
+            (records / "occupied.md").write_text(FINDINGS)
+            (records / "approved-link").symlink_to(self.root / "approved.md")
+            (records / "dangling").symlink_to(records / "missing")
+            (records / "nested-link").symlink_to(records, target_is_directory=True)
+            (records / "outside-link").symlink_to(self.root.parent, target_is_directory=True)
+            os.link(self.root / "test_source.py", records / "test-link")
+            foreign = "records/other-review.json"
+            run = self.create(name, bindings={"another-review-result": files(foreign)})
             findings, result = f"{name}-findings", f"{name}-result"
             cases = {
                 "source": files("source.py"), "tests": files("test_source.py"), "approved": files("approved.md"),
@@ -212,11 +215,8 @@ class ReviewerPublicationTests(unittest.TestCase):
             }
             for problem, binding in cases.items():
                 with self.subTest(role=name, problem=problem):
-                    run = self.create(name)
-                    # Integration also checks artifact mappings. Set the unsafe binding
-                    # after integration to exercise the reviewer boundary directly.
-                    mapping = {**run.artifact_mapping, findings: binding, "another-review-result": files(foreign)}
-                    with closing(sqlite3.connect(self.store.database_path)) as db, db:
+                    mapping = {**run.artifact_mapping, findings: binding}
+                    with tamper(self.store, "runs") as db:
                         db.execute("UPDATE runs SET artifact_mapping = ? WHERE id = ?", (json.dumps(mapping), run.id))
                     blocked = self.runner.advance(run.id)
                     self.assertIs(blocked.status, AdvanceStatus.BLOCKED, blocked)
@@ -224,6 +224,8 @@ class ReviewerPublicationTests(unittest.TestCase):
                     self.adapter.execute.assert_not_called()
                     self.assertFalse(self.output(run, result).exists())
                     self.assertFalse((self.root / foreign).exists())
+                    with tamper(self.store, "runs") as db:
+                        db.execute("UPDATE runs SET artifact_mapping = ? WHERE id = ?", (json.dumps(run.artifact_mapping), run.id))
         self.assertEqual((records / "occupied.md").read_text(), FINDINGS)
         for path in ("source.py", "test_source.py", "approved.md"):
             self.assertEqual((self.root / path).read_text(), f"Original {path}\n")
@@ -231,6 +233,7 @@ class ReviewerPublicationTests(unittest.TestCase):
     def test_each_reviewer_can_report_failure_and_block_the_quality_gate(self):
         for failed in REVIEWERS:
             with self.subTest(role=failed):
+                self.setUp()
                 root = f"records/{failed}"
                 bindings = {artifact: files(f"{root}/{artifact}.out") for name in (*REVIEWERS, "testing")
                             for artifact in self.workflow[name].outputs}
@@ -250,6 +253,7 @@ class ReviewerPublicationTests(unittest.TestCase):
     def test_partial_publication_blocks_completion_and_cannot_replay(self):
         for name in REVIEWERS:
             with self.subTest(role=name):
+                self.setUp()
                 run = self.create(name)
                 self.adapter.execute.side_effect = lambda request: self.response(run, name, request)
 
@@ -269,7 +273,7 @@ class ReviewerPublicationTests(unittest.TestCase):
                 self.assertEqual(self.output(run, f"{name}-findings").read_text(), FINDINGS)
                 self.assertFalse(self.output(run, f"{name}-result").exists())
                 self.assertIs(saved.stages["next"].status, StageStatus.PENDING)
-                self.assertIs(self.runner.advance(run.id).status, AdvanceStatus.BLOCKED)
+                self.assertIs(self.runner.advance(run.id).status, AdvanceStatus.INTERRUPTED)
                 self.adapter.execute.assert_called_once()
 
     def test_existing_file_created_during_adapter_execution_blocks_both_publications(self):
@@ -288,11 +292,12 @@ class ReviewerPublicationTests(unittest.TestCase):
         self.assertFalse(self.output(run, f"{name}-findings").exists())
 
     def test_input_or_checkout_drift_during_review_blocks_publication(self):
-        (self.root / "records").mkdir()
-        original = self.root / "records/original.md"
-        original.write_text("Approved evidence")
         for drift in ("input", "checkout"):
             with self.subTest(drift=drift):
+                self.setUp()
+                (self.root / "records").mkdir()
+                original = self.root / "records/original.md"
+                original.write_text("Approved evidence")
                 name = "code-review"
                 run = self.create(name, bindings={"approved": files("records/original.md")})
 
@@ -336,7 +341,7 @@ class ReviewerPublicationTests(unittest.TestCase):
             publish_new_file(root, path, content)
 
         with patch("harness.reviewer.publish_new_file", side_effect=swap_parent):
-            self.assertIs(self.runner.advance(run.id).status, AdvanceStatus.FAILED)
+            self.assertIs(self.runner.advance(run.id).status, AdvanceStatus.INTERRUPTED)
         self.assertEqual(list(outside.iterdir()), [])
 
     def test_git_ignored_tracked_path_is_rejected_even_when_absent_from_the_worktree(self):
@@ -355,10 +360,11 @@ class ReviewerPublicationTests(unittest.TestCase):
         self.adapter.execute.assert_not_called()
         self.assertFalse(path.exists())
 
-    def test_interrupted_publication_recovers_only_a_complete_verified_checkpoint(self):
+    def test_interrupted_publication_keeps_hold_until_completion_and_effect_proof(self):
         for name in REVIEWERS:
             for checkpoint in (False, True):
                 with self.subTest(role=name, checkpoint=checkpoint):
+                    self.setUp()
                     folder = f"records/{name}/{checkpoint}"
                     run = self.create(name, bindings={artifact: files(f"{folder}/{artifact}")
                                                       for artifact in self.workflow[name].outputs})
@@ -395,14 +401,15 @@ class ReviewerPublicationTests(unittest.TestCase):
                         with self.assertRaises(RunStateError):
                             recover(capture())
                         path.write_text(FINDINGS)
-                        self.assertIs(recover(saved["review_publication"]).stages[name].status, StageStatus.SUCCEEDED)
+                        with self.assertRaisesRegex(RunStateError, "effect evidence"):
+                            recover(saved["review_publication"])
                     else:
                         self.assertFalse(self.output(run, result).exists())
                         self.output(run, result).write_text(json.dumps({
                             "artifact_id": result, "stage_id": name, "attempt_id": outcome.attempt_id,
                             "revision": self.baseline, "passed": True,
                         }))
-                        with self.assertRaisesRegex(RunStateError, "recorded Harness review publication"):
+                        with self.assertRaisesRegex(RunStateError, "effect evidence"):
                             recover(capture())
                         store.resolve_interrupted(run.id, name, attempt_id=outcome.attempt_id, operator="fixture",
                                                   prior_work_stopped=True, stop_run=True)
@@ -412,7 +419,7 @@ class ReviewerPublicationTests(unittest.TestCase):
         for producer, consumer in ((False, True), (True, False), (False, False)):
             with self.subTest(producer=producer, consumer=consumer):
                 review_plan, mapping = self.review_plan("code-review", producer=producer, consumer=consumer)
-                with self.assertRaisesRegex(RunStateError, "code-review-diff"):
+                with self.assertRaisesRegex(RunStateError, "SDLC contract|effective scope"):
                     self.store.create(review_plan, artifact_mapping=mapping)
                 self.assertFalse(self.store.database_path.exists())
 
@@ -421,7 +428,7 @@ class ReviewerPublicationTests(unittest.TestCase):
             with self.subTest(stage_id=stage_id, role=role):
                 review = stage(stage_id)
                 malformed = replace(review, role=role)
-                with self.assertRaisesRegex(RunStateError, "must use stage code-review with role code-reviewer"):
+                with self.assertRaisesRegex(RunStateError, "SDLC contract|effective scope"):
                     self.store.create(plan(malformed), artifact_mapping={})
                 self.assertFalse(self.store.database_path.exists())
 
@@ -435,7 +442,7 @@ class ReviewerPublicationTests(unittest.TestCase):
             plan(stage("finish", inputs=("code-review-result",))),
         ):
             with self.subTest(candidate=candidate):
-                with self.assertRaisesRegex(RunStateError, "requires an active code-review"):
+                with self.assertRaisesRegex(RunStateError, "SDLC contract|effective scope"):
                     self.store.create(candidate, artifact_mapping={})
                 self.assertFalse(self.store.database_path.exists())
 
@@ -443,8 +450,8 @@ class ReviewerPublicationTests(unittest.TestCase):
         renamed = stage("code-reveiw")
         stage_contract = replace(renamed, workflow_contract="sdlc")
         for candidate, error in (
-            (replace(plan(renamed), workflow_contract="sdlc"), "requires an active code-review"),
-            (plan(stage_contract), "requires an active code-review"),
+            (replace(plan(renamed), workflow_contract="sdlc"), "SDLC contract|effective scope"),
+            (plan(stage_contract), "SDLC contract|effective scope"),
             (replace(plan(stage_contract), workflow_contract="generic"), "conflicts"),
             (replace(plan(stage("code-review")), workflow_contract="generic"), "conflicts"),
             (plan(replace(stage("elsewhere"), role="code-reviewer", workflow_contract="generic")), "conflicts"),
@@ -463,48 +470,25 @@ class ReviewerPublicationTests(unittest.TestCase):
             replace(review_plan, groups=(*review_plan.groups, (alias,))),
             replace(review_plan, skipped=(alias,)),
         ):
-            with self.assertRaisesRegex(RunStateError, "must use stage code-review with role code-reviewer"):
+            with self.assertRaisesRegex(RunStateError, "SDLC contract|effective scope"):
                 self.store.create(candidate, artifact_mapping=mapping)
             self.assertFalse(self.store.database_path.exists())
 
     def test_new_run_cannot_use_revision_only_legacy_plan(self):
         review_plan, mapping = self.review_plan("code-review", producer=False, consumer=False, legacy=True)
-        with self.assertRaisesRegex(RunStateError, "code-review-diff"):
+        with self.assertRaisesRegex(RunStateError, "SDLC contract|effective scope"):
             self.store.create(review_plan, artifact_mapping=mapping)
         self.assertFalse(self.store.database_path.exists())
 
-    def test_generic_plan_can_use_revision_only_integration(self):
-        run = self.create(producer=False)
-        self.assertEqual(run.plan[0].outputs, ("integrated-revision",))
-        self.adapter.execute.return_value = ExecutionResult(ExecutionStatus.SUCCESS, 0.1)
-        self.assertIs(self.runner.advance(run.id).status, AdvanceStatus.COMPLETED)
-
-    def test_saved_legacy_plan_keeps_direct_file_contract(self):
-        name = "code-review"
-        # Seed a revision-only snapshot using the creation behavior before Stage 4.
-        with patch("harness.run_state._validate_new_sdlc_plan"):
-            run = self.create(name, producer=False, consumer=False, legacy=True)
-        with closing(sqlite3.connect(self.store.database_path)) as db, db:
-            encoded, = db.execute("SELECT plan FROM runs WHERE id = ?", (run.id,)).fetchone()
-            old_plan = json.loads(encoded)
-            for item in old_plan["stages"]:
-                del item["output_contract"]
-            db.execute("UPDATE runs SET plan = ? WHERE id = ?", (json.dumps(old_plan), run.id))
-
-        def legacy(request):
-            message = json.loads(request.prompt.split("\n\n", 1)[1])
-            self.assertNotIn("review_response", message)
-            [report] = message["json_reports"]
-            path = self.root / report["path"]
-            path.parent.mkdir(exist_ok=True)
-            path.write_text(json.dumps({**report["template"], "passed": True}))
-            self.output(run, f"{name}-findings").write_text(FINDINGS)
-            return ExecutionResult(ExecutionStatus.SUCCESS, 0.1, text="Legacy summary")
-
-        self.adapter.execute.side_effect = legacy
-        self.assertIs(self.runner.advance(run.id).status, AdvanceStatus.COMPLETED)
-        record = self.store.inspect(run.id).stages[name]
-        self.assertNotIn("review_publication", record.evidence)
+    def test_generic_plan_can_use_its_own_revision_check(self):
+        from harness.orchestration import CheckResult
+        check = stage("commit-check", "deterministic_gate", outputs=("revision",))
+        run = self.store.create(plan(check), artifact_mapping={"revision": REVISION})
+        runner = SequentialOrchestrator(self.store, self.adapter, checks={
+            "commit-check": lambda _: CheckResult(True, revisions={"revision": self.baseline}),
+        })
+        self.assertIs(runner.advance(run.id).status, AdvanceStatus.COMPLETED)
+        self.adapter.execute.assert_not_called()
 
 
 class ReviewerPermissionsTests(unittest.TestCase):

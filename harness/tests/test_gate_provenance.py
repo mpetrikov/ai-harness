@@ -1,10 +1,8 @@
 import json
 import os
-import sqlite3
 import subprocess
 import tempfile
 import unittest
-from contextlib import closing
 from dataclasses import asdict, replace
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -15,6 +13,7 @@ from harness.execution import ExecutionResult, ExecutionStatus
 from harness.orchestration import AdvanceStatus, SequentialOrchestrator, decide_approval, inspect_approval
 from harness.run_state import RunExecution, RunStateError, RunStore, StageStatus
 from harness.tests.test_orchestration import files, plan, stage
+from .state_fixtures import component_run, replace_record
 
 
 REPORT_STAGES = {
@@ -72,7 +71,7 @@ class GateProvenanceTests(unittest.TestCase):
                             dependencies=tuple(item.id for item in stages)))
         stages.append(stage("review", inputs=outputs, dependencies=("integration",)))
         stages.append(stage("qa", inputs=("integrated-revision",), dependencies=("integration", "review")))
-        run = self.store.create(plan(*stages), artifact_mapping=mapping)
+        run = component_run(self, self.store, stages, mapping)
         self.completed(run, "baseline")
         if implementation:
             self.adapter.execute.side_effect = self.write_outputs
@@ -87,13 +86,13 @@ class GateProvenanceTests(unittest.TestCase):
         self.git("add", "source-notes")
         self.git("commit", "-qm", "Record candidate notes")
         self.baseline = self.git("rev-parse", "HEAD")
-        run = self.store.create(plan(
+        run = component_run(self, self.store, (
             stage("baseline", inputs=("source-baseline",)),
             stage("integration", "deterministic_gate", inputs=("source-baseline", "notes"),
                   outputs=("integrated-revision",), dependencies=("baseline",)),
             stage("review", inputs=("integrated-revision",), dependencies=("integration",)),
-            stage("indirect", dependencies=("review",)),
-        ), artifact_mapping={"source-baseline": REVISION, "integrated-revision": REVISION,
+            stage("indirect", "deterministic_gate", dependencies=("review",)),
+        ), {"source-baseline": REVISION, "integrated-revision": REVISION,
                              "notes": files("source-notes")})
         for name in ("baseline", "integration", "review"):
             self.completed(run, name)
@@ -102,14 +101,15 @@ class GateProvenanceTests(unittest.TestCase):
         notes.write_text("Notes at another commit")
         self.git("commit", "-qam", "Different clean revision")
         drifted = self.git("rev-parse", "HEAD")
-        blocked = self.runner.advance(run.id)
-        self.assertIs(blocked.status, AdvanceStatus.BLOCKED)
-        self.assertIn("does not match the checked-out revision", blocked.diagnostics)
+        with self.assertRaisesRegex(ArtifactError, "does not match the checked-out revision"):
+            with self.store.execution(run.id) as execution:
+                execution.start("indirect")
         self.assertEqual(self.store.inspect(run.id), ready)
 
         self.git("checkout", "-q", "--detach", self.baseline)
         with self.store.execution(run.id) as execution:
             attempt = execution.start("indirect")
+            execution._record_gate_pass({})
         dirty = self.root / "untracked"
         dirty.touch()
 
@@ -247,14 +247,13 @@ class GateProvenanceTests(unittest.TestCase):
     def test_review_diff_rejects_a_recorded_baseline_that_is_not_a_commit(self):
         self.new_project()
         run = self.create_candidate_run(diff="records/review.diff")
-        evidence = self.store.inspect(run.id).stages["baseline"].evidence
-        evidence["inputs"]["source-baseline"]["revision"] = self.git("rev-parse", "HEAD^{tree}")
-        with closing(sqlite3.connect(self.store.database_path)) as db, db:
-            db.execute("UPDATE stages SET evidence = ? WHERE run_id = ? AND stage_id = 'baseline'",
-                       (json.dumps(evidence), run.id))
+        def change_input(payload):
+            payload["inputs"]["source-baseline"]["revision"] = self.git("rev-parse", "HEAD^{tree}")
+            return payload
+        replace_record(self.store, run.id, "baseline", "attempt_started", change_input)
         result = self.runner.advance(run.id)
         self.assertIs(result.status, AdvanceStatus.BLOCKED)
-        self.assertIn("Git revision check failed", result.diagnostics)
+        self.assertIn("original source baseline", result.diagnostics)
         self.assertFalse((self.root / "records/review.diff").exists())
 
     def test_review_diff_requires_a_new_ignored_destination(self):
@@ -358,7 +357,7 @@ class GateProvenanceTests(unittest.TestCase):
                 inputs=(*release_outputs, "integrated-revision", "quality-gate-evidence"), outputs=("release-decision",),
             ))
             mapping.update({name: files(f"records/{name}") for name in (*release_outputs, "release-decision")})
-        run = self.store.create(plan(*stages), artifact_mapping=mapping)
+        run = component_run(self, self.store, stages, mapping)
         self.completed(run, "integration")
         return run
 
@@ -543,18 +542,16 @@ class GateProvenanceTests(unittest.TestCase):
         self.new_project()
         run = self.create_candidate_run()
         self.completed(run, "integration")
-        legacy = self.store.inspect(run.id).stages["integration"].evidence
-        del legacy["starting_outputs"]
-        with closing(sqlite3.connect(self.store.database_path)) as db, db:
-            db.execute("UPDATE stages SET evidence = ? WHERE run_id = ? AND stage_id = 'integration'",
-                       (json.dumps(legacy), run.id))
+        def remove_starting_outputs(payload):
+            payload.pop("starting_outputs")
+            return payload
+        replace_record(self.store, run.id, "integration", "attempt_started", remove_starting_outputs)
         result = self.runner.advance(run.id)
         self.assertIs(result.status, AdvanceStatus.BLOCKED)
-        self.assertIn("no recorded starting output evidence", result.diagnostics)
-        self.assertEqual(self.store.inspect(run.id).stages["integration"].evidence["gate_pass"], legacy["gate_pass"])
+        self.assertIn("starting_outputs", result.diagnostics)
         self.adapter.execute.assert_called_once()
 
-    def test_legacy_agent_output_provenance_is_required_for_approval_and_progression(self):
+    def test_agent_output_provenance_is_required_for_approval_and_progression(self):
         for change in ("missing", "missing-artifact", "unchanged", "wrong-path", "valid-reuse", "changed-original"):
             with self.subTest(change=change):
                 self.new_project()
@@ -582,11 +579,23 @@ class GateProvenanceTests(unittest.TestCase):
                     evidence["starting_outputs"]["draft"] = {"records/other": None}
                 elif change == "changed-original":
                     evidence["starting_outputs"]["draft"]["records/draft"] = "0" * 64
-                with closing(sqlite3.connect(self.store.database_path)) as db, db:
-                    db.execute("UPDATE stages SET evidence = ? WHERE run_id = ? AND stage_id = 'author'",
-                               (json.dumps(evidence), run.id))
+                def change_start(payload):
+                    if "starting_outputs" in evidence:
+                        payload["starting_outputs"] = evidence["starting_outputs"]
+                    else:
+                        payload.pop("starting_outputs")
+                    return payload
+                replace_record(self.store, run.id, "author", "attempt_started", change_start)
                 store = RunStore(self.root)
-                self.assertEqual(store.inspect(run.id).stages["author"].evidence, evidence)
+                if change in ("missing", "missing-artifact", "wrong-path"):
+                    reason = "starting_outputs|starting output"
+                    with self.assertRaisesRegex(RunStateError, reason):
+                        store.inspect(run.id)
+                    denied = SequentialOrchestrator(store, self.adapter).advance(run.id)
+                    self.assertIs(denied.status, AdvanceStatus.BLOCKED)
+                    self.assertRegex(denied.diagnostics, reason)
+                    self.adapter.execute.assert_not_called()
+                    continue
                 runner = SequentialOrchestrator(store, self.adapter)
                 result = runner.advance(run.id)
                 self.adapter.execute.assert_not_called()
@@ -602,21 +611,20 @@ class GateProvenanceTests(unittest.TestCase):
                         inspect_approval(store, run.id, "approve")
                     self.assertIs(store.inspect(run.id).stages["next"].status, StageStatus.PENDING)
 
-    def test_legacy_agent_without_starting_evidence_blocks_completion(self):
+    def test_agent_without_starting_evidence_blocks_completion(self):
         self.new_project()
         run = self.store.create(plan(stage("author", outputs=("draft",))),
                                 artifact_mapping={"draft": files("records/draft")})
         self.adapter.execute.side_effect = self.write_outputs
         self.completed(run, "author")
         self.adapter.execute.reset_mock()
-        evidence = self.store.inspect(run.id).stages["author"].evidence
-        del evidence["starting_outputs"]
-        with closing(sqlite3.connect(self.store.database_path)) as db, db:
-            db.execute("UPDATE stages SET evidence = ? WHERE run_id = ?", (json.dumps(evidence), run.id))
-        self.assertIs(self.store.inspect(run.id).stages["author"].status, StageStatus.SUCCEEDED)
+        def remove_starting_outputs(payload):
+            payload.pop("starting_outputs")
+            return payload
+        replace_record(self.store, run.id, "author", "attempt_started", remove_starting_outputs)
         result = self.runner.advance(run.id)
         self.assertIs(result.status, AdvanceStatus.BLOCKED)
-        self.assertIn("starting output evidence", result.diagnostics)
+        self.assertIn("starting_outputs", result.diagnostics)
         self.adapter.execute.assert_not_called()
 
     def test_untouched_preexisting_report_fails_completion_and_recovery(self):
@@ -633,18 +641,18 @@ class GateProvenanceTests(unittest.TestCase):
                         self.runner.advance(run.id)
                     record = self.store.inspect(run.id).stages["testing"]
                     evidence = {artifact: asdict(capture_files(self.root, artifact, (path,)))}
-                    with self.assertRaisesRegex(RunStateError, "was not produced by this attempt"):
+                    with self.assertRaisesRegex(RunStateError, "effect evidence"):
                         self.store.resolve_interrupted(
                             run.id, "testing", attempt_id=record.attempt_id, operator="reviewer",
                             prior_work_stopped=True, evidence={"artifacts": evidence},
                         )
-                    other = self.store.create(plan(stage("other")), artifact_mapping={})
+                    other = self.store.create(plan(replace(stage("other"), role="unrelated-fixture")), artifact_mapping={})
                     self.assertIs(self.runner.advance(other.id).status, AdvanceStatus.INTERRUPTED)
                 else:
                     blocked = self.runner.advance(run.id)
                     self.assertIn("was not produced by this attempt", blocked.diagnostics)
                     self.assertIs(blocked.status, AdvanceStatus.BLOCKED)
-                    self.assertIs(self.runner.advance(run.id).status, AdvanceStatus.BLOCKED)
+                    self.assertIs(self.runner.advance(run.id).status, AdvanceStatus.INTERRUPTED)
                 self.assertEqual(path.read_text(), "Old report")
 
     def test_original_reuse_requires_explicit_contract_and_exact_bytes(self):
@@ -674,7 +682,7 @@ class GateProvenanceTests(unittest.TestCase):
                     evidence = self.store.inspect(run.id).stages["document"].evidence
                     self.assertEqual(evidence["starting_outputs"]["original"], evidence["artifacts"]["original"]["files"])
 
-    def test_recovery_accepts_new_report_for_the_original_attempt(self):
+    def test_recovery_refuses_new_report_without_attributable_completion(self):
         self.new_project()
         run = self.create_quality_run()
 
@@ -688,12 +696,12 @@ class GateProvenanceTests(unittest.TestCase):
         record = self.store.inspect(run.id).stages["testing"]
         path = self.root / "records/test-results.json"
         report = asdict(capture_files(self.root, "test-results", (path,)))
-        saved = self.store.resolve_interrupted(
-            run.id, "testing", attempt_id=record.attempt_id, operator="reviewer", prior_work_stopped=True,
-            evidence={"artifacts": {"test-results": report}},
-        )
-        self.assertIs(saved.stages["testing"].status, StageStatus.SUCCEEDED)
-        self.assertEqual(saved.stages["testing"].attempt_id, record.attempt_id)
+        with self.assertRaisesRegex(RunStateError, "effect evidence"):
+            self.store.resolve_interrupted(
+                run.id, "testing", attempt_id=record.attempt_id, operator="reviewer", prior_work_stopped=True,
+                evidence={"artifacts": {"test-results": report}},
+            )
+        self.assertIs(self.store.inspect(run.id).stages["testing"].status, StageStatus.IN_PROGRESS)
         self.adapter.execute.assert_called_once()
 
     def test_quality_publication_preserves_input_and_unrelated_file(self):

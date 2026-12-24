@@ -95,3 +95,7 @@ def _quality_gate(context: CheckContext) -> CheckResult:
 
 
 SDLC_CHECKS: dict[str, CheckHandler] = {"integration": _integration, "quality-gate": _quality_gate}
+
+
+def trusted_sdlc_check(check_id: str | None) -> CheckHandler | None:
+    return {"integration": _integration, "quality-gate": _quality_gate}.get(check_id)

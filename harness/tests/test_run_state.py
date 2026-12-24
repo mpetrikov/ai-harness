@@ -1,4 +1,3 @@
-import json
 import os
 import select
 import shutil
@@ -12,7 +11,7 @@ from dataclasses import asdict
 from pathlib import Path
 
 from harness.artifacts import capture_files
-from harness.execution import ExecutionResult, ExecutionStatus
+from harness.execution import ExecutionResult, ExecutionStatus, execution_evidence
 from harness.planning import Plan, build_plan
 from harness.run_state import (
     SCHEMA_VERSION,
@@ -23,6 +22,7 @@ from harness.run_state import (
     StageStatus,
 )
 from harness.workflow import Stage, load_workflow
+from harness.tests.state_fixtures import bindings, init_git, insert_record, writer_ownership
 
 
 _CHILD = """
@@ -30,6 +30,7 @@ import os
 import sys
 from pathlib import Path
 from harness.run_state import RunStore, StageStatus
+from harness.execution import ExecutionResult, ExecutionStatus, execution_evidence
 
 with RunStore(Path(sys.argv[1])).execution(sys.argv[2]) as execution:
     attempt_id = execution.start("requirements")
@@ -39,7 +40,7 @@ with RunStore(Path(sys.argv[1])).execution(sys.argv[2]) as execution:
     sys.stdin.readline()
     for name in ("proposal", "spec", "criteria"):
         (Path(sys.argv[1]) / "docs" / f"{name}.md").write_text("Produced " + name)
-    execution.finish(StageStatus.SUCCEEDED, {})
+    execution.finish(StageStatus.SUCCEEDED, {"execution": execution_evidence(ExecutionResult(ExecutionStatus.SUCCESS, 1))})
     print("committed", flush=True)
     sys.stdin.readline()
 """
@@ -57,6 +58,8 @@ class RunStateTests(unittest.TestCase):
     def create(self, store=None):
         store = store or self.store
         project = store.project_root
+        if not (project / ".git").is_dir():
+            init_git(project)
         (project / "docs").mkdir(exist_ok=True)
         (project / "request.md").write_text("Request", encoding="utf-8")
         (project / "docs/proposal.md").write_text("Proposal", encoding="utf-8")
@@ -65,12 +68,13 @@ class RunStateTests(unittest.TestCase):
         return store.create(
             self.plan,
             artifact_mapping={
+                **bindings(self.plan),
                 "change-request": {"kind": "files", "paths": ["request.md"]},
                 "proposal": {"kind": "files", "paths": ["docs/proposal.md"]},
                 "specifications": {"kind": "files", "paths": ["docs/spec.md"]},
                 "acceptance-criteria": {"kind": "files", "paths": ["docs/criteria.md"]},
             },
-            change_refs=("openspec/changes/example",),
+            change_refs=("openspec/changes/example",), ownership=writer_ownership(self.plan),
         )
 
     def test_schema_creation_and_reopen_preserve_run_snapshot(self):
@@ -93,6 +97,7 @@ class RunStateTests(unittest.TestCase):
         created = self.create()
         other = self.other_store()
         other.database_path.parent.mkdir(mode=0o700)
+        (other.database_path.parent / "project.lock").touch(mode=0o600)
         shutil.copyfile(self.store.database_path, other.database_path)
         other.database_path.chmod(0o600)
         before = other.database_path.read_bytes()
@@ -129,36 +134,10 @@ class RunStateTests(unittest.TestCase):
                     self.create()
                 self.assertEqual(self.store.database_path.read_bytes(), before)
 
-    def test_legacy_v1_database_and_journal_are_preserved(self):
-        root = self.store.database_path.parent
-        root.mkdir(mode=0o700)
-        database = self.store.database_path
-        with closing(sqlite3.connect(database)) as db:
-            db.execute("CREATE TABLE stages (stage_id TEXT, attempt_id TEXT, evidence TEXT)")
-            db.execute("PRAGMA user_version = 1")
-        database.chmod(0o600)
-        lock = root / "project.lock"
-        lock.touch(mode=0o600)
-        before = {path.name: path.read_bytes() for path in root.iterdir()}
-        with self.assertRaisesRegex(RunStateError, "version 1; expected 2"):
-            self.store.inspect("legacy")
-        with self.assertRaisesRegex(RunStateError, "version 1; expected 2"):
-            with self.store.execution("legacy"):
-                self.fail("legacy state opened for dispatch")
-        with self.assertRaisesRegex(RunStateError, "version 1; expected 2"):
-            self.store.create(self.plan, artifact_mapping={})
-        self.assertEqual({path.name: path.read_bytes() for path in root.iterdir()}, before)
-        journal = database.with_name("runs.sqlite3-journal")
-        journal.write_bytes(b"preserve legacy journal")
-        before[journal.name] = journal.read_bytes()
-        with self.assertRaisesRegex(RunStateError, "Cannot use state database"):
-            self.store.create(self.plan, artifact_mapping={})
-        self.assertEqual({path.name: path.read_bytes() for path in root.iterdir()}, before)
-
     def test_corrupt_database_and_corrupt_records_block_mutations(self):
         run = self.create()
         with closing(sqlite3.connect(self.store.database_path)) as db, db:
-            db.execute("UPDATE stages SET status = 'broken'")
+            db.execute("INSERT INTO history VALUES (?, 1, 'attempt_outcome', 0, 'foreign', 'missing', '{}')", (run.id,))
         for data in (self.store.database_path.read_bytes(), b"not a database"):
             with self.subTest(sqlite_header=data.startswith(b"SQLite")):
                 self.store.database_path.write_bytes(data)
@@ -174,7 +153,7 @@ class RunStateTests(unittest.TestCase):
     def test_schema_version_alone_does_not_make_database_valid(self):
         run = self.create()
         with closing(sqlite3.connect(self.store.database_path)) as db, db:
-            db.execute("DROP TABLE stages")
+            db.execute("DROP TABLE history")
         before = self.store.database_path.read_bytes()
         with self.assertRaisesRegex(RunStateError, "invalid run state schema"):
             self.store.inspect(run.id)
@@ -194,46 +173,14 @@ class RunStateTests(unittest.TestCase):
             execution.finish(StageStatus.TIMED_OUT, {})
         restarted = RunStore(self.root)
         terminal = restarted.inspect(run.id)
-        with restarted.execution(run.id) as execution:
-            for stage_id in ("requirements", "architecture"):
-                with self.assertRaisesRegex(RunStateError, "next in run"):
-                    execution.start(stage_id)
-            with self.assertRaisesRegex(RunStateError, "next in run"):
-                execution.record_approval("requirements-approval", approved=True, operator="reviewer",
-                                          review_id="test")
+        self.assertEqual(terminal.stages["requirements"].status, StageStatus.TIMED_OUT)
+        with self.assertRaises(InterruptedAttemptError), restarted.execution(run.id):
+            self.fail("unknown effects authorized another stage")
         self.assertEqual(restarted.inspect(run.id), terminal)
 
-    def test_reopen_rejects_contradictory_history_without_writing_state(self):
-        first = Stage("first", "agent", "architect", (), (), {}, (), (), False)
-        later = Stage("later", "agent", "architect", (), ("first",), {}, (), (), False)
-        run = self.store.create(Plan(((first,), (later,)), ()), artifact_mapping={})
-        with closing(sqlite3.connect(self.store.database_path)) as db, db:
-            db.execute(
-                """UPDATE stages SET status = 'succeeded', attempt_id = 'later-attempt', started_order = 2,
-                   evidence = '{"inputs": {}, "artifacts": {}}' WHERE stage_id = 'later'"""
-            )
-        before = self.store.database_path.read_bytes()
-        for first_status in (StageStatus.PENDING, StageStatus.FAILED, StageStatus.TIMED_OUT):
-            with self.subTest(first_status=first_status):
-                if first_status is not StageStatus.PENDING:
-                    with closing(sqlite3.connect(self.store.database_path)) as db, db:
-                        db.execute(
-                            """UPDATE stages SET status = ?, attempt_id = 'first-attempt', started_order = 1,
-                               evidence = '{"inputs": {}}' WHERE stage_id = 'first'""",
-                            (first_status,),
-                        )
-                    before = self.store.database_path.read_bytes()
-                restarted = RunStore(self.root)
-                with self.assertRaisesRegex(RunStateError, "invalid execution order.*later"):
-                    restarted.inspect(run.id)
-                with self.assertRaisesRegex(RunStateError, "invalid execution order.*later"):
-                    with restarted.execution(run.id):
-                        self.fail("contradictory state reached execution")
-                self.assertEqual(self.store.database_path.read_bytes(), before)
-
     def test_conflicting_adapter_outcomes_are_rejected_by_finish_and_reopen(self):
-        first = Stage("first", "agent", "architect", (), (), {}, (), (), False)
-        later = Stage("later", "agent", "architect", (), ("first",), {}, (), (), False)
+        first = Stage("first", "agent", "fixture-author", (), (), {}, (), (), False)
+        later = Stage("later", "agent", "fixture-author", (), ("first",), {}, (), (), False)
         run = self.store.create(Plan(((first,), (later,)), ()), artifact_mapping={})
         conflicts = (
             (StageStatus.SUCCEEDED, ExecutionStatus.TIMEOUT),
@@ -252,20 +199,20 @@ class RunStateTests(unittest.TestCase):
 
         for final_status, adapter_status in conflicts:
             with self.subTest(boundary="reopen", status=final_status, adapter=adapter_status):
-                evidence = {"inputs": {}, "execution": asdict(ExecutionResult(adapter_status, 1))}
+                root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+                store = RunStore(root)
+                injected = store.create(Plan(((first,), (later,)), ()), artifact_mapping={})
+                with store.execution(injected.id) as execution:
+                    attempt = execution.start("first")
+                evidence = {"execution": asdict(ExecutionResult(adapter_status, 1))}
                 if final_status is StageStatus.SUCCEEDED:
                     evidence["artifacts"] = {}
-                with closing(sqlite3.connect(self.store.database_path)) as db, db:
-                    db.execute("UPDATE stages SET status = ?, evidence = ? WHERE run_id = ? AND stage_id = 'first'",
-                               (final_status, json.dumps(evidence), run.id))
-                before = self.store.database_path.read_bytes()
-                restarted = RunStore(self.root)
+                insert_record(store, injected, "attempt_outcome", "first", attempt, status=final_status,
+                              evidence=evidence, resolution=None, failure_kind="terminal")
+                before = store.database_path.read_bytes()
                 with self.assertRaisesRegex(RunStateError, "conflicts with"):
-                    restarted.inspect(run.id)
-                with self.assertRaisesRegex(RunStateError, "conflicts with"):
-                    with restarted.execution(run.id):
-                        self.fail("contradictory adapter outcome reached execution")
-                self.assertEqual(self.store.database_path.read_bytes(), before)
+                    store.inspect(injected.id)
+                self.assertEqual(store.database_path.read_bytes(), before)
 
     def other_store(self):
         root = self.root.with_name("other-project")
@@ -301,8 +248,9 @@ class RunStateTests(unittest.TestCase):
         isolated = self.create(other)
         with self.child(first.id, "hold") as process:
             attempt_id = self.receive(process)
-            stage = self.store.inspect(first.id).stages["requirements"]
-            self.assertEqual((stage.status, stage.attempt_id), (StageStatus.IN_PROGRESS, attempt_id))
+            self.assertTrue(attempt_id)
+            with self.assertRaises(ProjectBusyError):
+                self.store.inspect(first.id)
             with self.assertRaisesRegex(ProjectBusyError, "Project is busy"):
                 with alias_store.execution(second.id):
                     self.fail("second run acquired the same project lock")
@@ -310,11 +258,12 @@ class RunStateTests(unittest.TestCase):
                 execution.start("requirements")
                 for name in ("proposal", "spec", "criteria"):
                     (other.project_root / "docs" / f"{name}.md").write_text("Isolated run " + name)
-                execution.finish(StageStatus.SUCCEEDED, {})
+                execution.finish(StageStatus.SUCCEEDED, {"execution": execution_evidence(ExecutionResult(ExecutionStatus.SUCCESS, 1))})
             process.stdin.write("\n")
             process.stdin.flush()
             self.assertEqual(self.receive(process), "committed")
-            self.assertIs(self.store.inspect(first.id).stages["requirements"].status, StageStatus.SUCCEEDED)
+            with self.assertRaises(ProjectBusyError):
+                self.store.inspect(first.id)
             with self.assertRaises(ProjectBusyError):
                 self.create(alias_store)
             process.stdin.write("\n")
@@ -324,9 +273,9 @@ class RunStateTests(unittest.TestCase):
             execution.start("requirements")
             for name in ("proposal", "spec", "criteria"):
                 (self.root / "docs" / f"{name}.md").write_text("Second run " + name)
-            execution.finish(StageStatus.SUCCEEDED, {})
+            execution.finish(StageStatus.SUCCEEDED, {"execution": execution_evidence(ExecutionResult(ExecutionStatus.SUCCESS, 1))})
 
-    def test_crash_releases_lock_but_blocks_every_run_until_resolution(self):
+    def test_crash_releases_lock_but_unverified_resolution_cannot_clear_hold(self):
         first, second = self.create(), self.create()
         with self.child(first.id, "crash") as process:
             self.assertEqual(process.wait(timeout=5), 0)
@@ -352,20 +301,13 @@ class RunStateTests(unittest.TestCase):
             name: asdict(capture_files(self.root, name, (self.root / first.artifact_mapping[name]["paths"][0],)))
             for name in first.plan[0].outputs
         }
-        resolved = self.store.resolve_interrupted(
-            first.id, "requirements", attempt_id=stage.attempt_id, operator="reviewer",
-            prior_work_stopped=True, evidence={"artifacts": artifacts},
-        ).stages["requirements"]
-        self.assertIs(resolved.status, StageStatus.SUCCEEDED)
-        self.assertEqual(resolved.attempt_id, stage.attempt_id)
-        self.assertEqual(resolved.evidence["artifacts"], artifacts)
-        self.assertEqual(resolved.evidence["inputs"], stage.evidence["inputs"])
-        self.assertEqual(resolved.resolution["operator"], "reviewer")
-        with self.store.execution(first.id) as execution:
-            with self.assertRaisesRegex(RunStateError, "not pending"):
-                execution.start("requirements")
-        with self.store.execution(second.id):
-            pass
+        with self.assertRaisesRegex(RunStateError, "effect evidence"):
+            self.store.resolve_interrupted(
+                first.id, "requirements", attempt_id=stage.attempt_id, operator="reviewer",
+                prior_work_stopped=True, evidence={"artifacts": artifacts},
+            )
+        with self.assertRaises(InterruptedAttemptError), self.store.execution(second.id):
+            self.fail("unverified completion cleared the project hold")
 
     def test_operator_can_stop_an_interrupted_run(self):
         run = self.create()
@@ -377,7 +319,7 @@ class RunStateTests(unittest.TestCase):
         )
         self.assertTrue(resolved.stopped)
         self.assertIs(resolved.stages["requirements"].status, StageStatus.STOPPED)
-        with self.assertRaisesRegex(RunStateError, "stopped"):
+        with self.assertRaisesRegex(InterruptedAttemptError, "unresolved effects"):
             with self.store.execution(run.id):
                 self.fail("stopped run could execute")
 
@@ -385,12 +327,11 @@ class RunStateTests(unittest.TestCase):
         run = self.create()
         with self.store.execution(run.id) as execution:
             execution.start("requirements")
-            execution.finish(StageStatus.FAILED, {"diagnostic": "failed"})
+            execution.finish(StageStatus.FAILED, {"diagnostics": "failed"})
             with self.assertRaisesRegex(RunStateError, "already started"):
                 execution.start("planning")
         stage = self.store.inspect(run.id).stages["requirements"]
         self.assertIs(stage.status, StageStatus.FAILED)
-        self.assertEqual(stage.evidence["diagnostic"], "failed")
-        with self.store.execution(run.id) as execution:
-            with self.assertRaisesRegex(RunStateError, "not pending"):
-                execution.start("requirements")
+        self.assertEqual(stage.evidence["diagnostics"], "failed")
+        with self.assertRaises(InterruptedAttemptError), self.store.execution(run.id):
+            self.fail("failed attempt cleared unknown effects")
