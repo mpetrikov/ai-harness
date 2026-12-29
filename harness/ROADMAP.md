@@ -1,7 +1,23 @@
 # ai-harness development roadmap
 
-Harness provides infrastructure for controlled AI execution. SDLC Harness is
-its first specialized workflow, for software development.
+Harness provides infrastructure for controlled AI execution in one codebase.
+SDLC Harness is the first specialized workflow and currently supports
+supervised software development.
+
+## Platform vision
+
+The platform will support five domains as their workflows are validated:
+
+- **SDLC Harness** for software engineering from requirements to release preparation.
+- **AI Agent Harness** for agent development, evaluation, and optimization.
+- **Content Harness** for text, audio, and video production.
+- **Product Management and Experimentation** for hypotheses, metrics, experiments, and analysis.
+- **Marketing and Growth** for marketing workflows and product growth.
+
+The first priority is the **Autonomous SDLC Loop**. Practical work on EN Study
+through OpenCode exposed the need to drive a complete OpenSpec lifecycle in
+one controlled run. The second priority is the **Management Agent Runtime
+and CTO MVP**, an interactive development lead for a specific project.
 
 ## Completed
 
@@ -103,40 +119,183 @@ Implemented and independently reviewed. [Astra Stage 9](../openspec/changes/arch
   The design addresses F-E2E-03 through trusted bindings and the original
   artifact index. Integration retains ownership of the authoritative diff.
 
-#### Deferred work
+## Delivery milestones
 
-- [ ] Deferred execution hardening (M3). Add bounded subprocess output handling and resource limits before enabling unattended or concurrent agent execution. Preserve structured OpenCode execution errors, including error type and reference when supplied, in sanitized adapter evidence.
-- [ ] [Herdr execution adapter](../openspec/changes/add-herdr-execution-adapter/proposal.md).
-- [ ] Parallel SDLC execution and Git worktree isolation.
+The current [Revision 4 design](../openspec/changes/add-supervised-retries-and-feedback-loops/design.md)
+and its recorded [architecture approval](../openspec/changes/add-supervised-retries-and-feedback-loops/architecture-review-response.md)
+govern the in-progress supervised change. The milestones below describe future
+planning and acceptance.
 
-## Remaining
+### 1. Complete the supervised lifecycle
 
-9. Quality gates and CI/CD.
-10. Harness observability and LLM cost tracking.
+Finish the approved lifecycle in tested increments. The operator continues
+to advance at most one stage per command and authorizes eligible retries and
+remediation under the approved rules.
 
-## Future directions
+Accept after qualification of the restricted worker in disposable WSL,
+independent Stage 2 acceptance, and independent verification of the offline
+lifecycle fixtures. Exercise safe technical retry, project holds and recovery
+without replay, complete typed QA and review results, atomic remediation,
+source ownership, fresh candidate checks, and Release Approval. Preserve
+original artifacts, decisions and task evidence. Record live qualification
+and required human approvals before provider dispatch.
 
-- **Harness Core extraction.** Extract shared execution, artifact, run state,
-  and approval infrastructure from the SDLC workflow.
-- **Content Harness.** Define a specialized workflow for content production.
-- **Agent Development Harness.** Define a specialized workflow for agent
-  development, evaluation, and optimization.
+### 2. Real-provider end-to-end verification
 
-These directions are roadmap items for future planning. See the separate
-[Learning Platform product roadmap](../docs/learning-platform-roadmap.md)
-for the two milestones carried forward to the future product repository.
+After milestone 1 and live authorization for the worker, credentials,
+network access and budget, start a fresh supervised OpenCode run from
+Requirements in a disposable project. Retain the Todo run as historical
+evidence.
 
-## Architectural requirements
+Accept a reviewed report that traces a successful run through Release
+Approval with real providers for the configured roles. Verify cross-process
+resume, new approvals and original artifacts, and the exact reviewed
+candidate. Record observed provider and adapter limits, including uncertain
+effects. Exercise deliberate failures offline when they cannot safely be
+induced live.
 
-- Keep the harness independent of agents and model providers.
-- Use OpenSpec as the shared source of requirements.
-- Support interchangeable OpenCode and Herdr execution modes.
-- Keep UX/UI design and design review independent.
-- Give agents direct access to original artifacts so requirements, decisions, and design details survive handoffs.
-- Use isolated Git worktrees for parallel source changes.
-- Use the [documented role-based model selection](README.md#model-routing). Complexity-based selection remains future work.
-- Require human approval for significant decisions.
+### 3. Priority 1 · Autonomous SDLC Loop
+
+Begin implementation after milestone 1. Require milestone 2 and offline
+acceptance of the autonomous controls before an authorized unattended
+provider pilot.
+
+- One invocation drives a saved workflow across all applicable stages:
+  Requirements, UX/UI, Architecture, Planning, Implementation, Integration,
+  QA, independent reviews, Quality Gate, and Release preparation and
+  approval. Trace the OpenSpec change, approvals, original artifact
+  handoffs, mapped implementation task snapshot, and final evidence through
+  run closure and operator reconciliation.
+- The deterministic runner advances only eligible transitions. Automatic
+  technical retry requires verified retry safety. Automatic product
+  remediation requires a complete typed negative gate, eligible owned
+  scope, and original feedback. A corrected candidate earns fresh
+  Integration, QA, applicable reviews, Quality Gate, Release evidence and
+  approval. A new approved policy must authorize both automatic routes.
+- Persist a stop reason for human approval, a blocking condition, budget
+  exhaustion, or verified completion. Stop at operator commit and
+  resolution checkpoints where the approved policy requires them.
+  Automating a writer commit requires explicit approval and equivalent
+  source verification. Release preparation has local authority and final
+  Release Approval remains human.
+- Verify restart and competing invocations against duplicate dispatch.
+  Invalid or stale evidence, unknown effects, unqualified isolation,
+  missing approvals and exhausted budgets all prevent the next dispatch.
+  Recover using verified durable evidence and preserve the audit trail.
+
+### 4. Priority 2 · Management Agent Runtime and CTO MVP
+
+Depend on milestone 3 for starting and following autonomous runs through
+stable operator interfaces. Read-only design can use stable supervised
+status and blocker contracts.
+
+- In OpenCode, the CTO can discuss a selected project's development, read
+  its roadmap and OpenSpec, propose or create a change within its granted
+  project permissions, and explain run status, evidence, budgets and blockers.
+- An authorized start delegates to the deterministic runner. The same
+  project, plan, budget, approval, isolation and effect checks apply at the
+  tool boundary. Test refusals of out-of-scope access, unauthorized
+  mutations and starts, and attempts to bypass a blocked transition.
+- Define a project-scoped development role with domain context, permissions
+  and explicit tool capabilities. New roles can supply their own definitions
+  and tools. The runner retains authority over routing and gate decisions.
+
+### 5. EN Study integration
+
+After the verified autonomous loop and CTO MVP, run a bounded EN Study pilot
+through project onboarding, an approved OpenSpec change, an authorized run,
+and reviewed completion. Verify scoped state, permissions and credentials.
+Record integration gaps before wider adoption.
+
+### 6. Additional domains and Shared Core extraction
+
+| Milestone | Dependency and outcome |
+|---|---|
+| AI Agent Harness and AI Engineering Lead | After the SDLC and CTO pilot, validate a second workflow with its own evaluation data, measures, evidence and permissions. Use it to test candidate shared boundaries. |
+| Shared Core and domain contract extraction | Requires working SDLC and second-domain contracts. Extract mechanisms exercised by both and verify that SDLC admission, evidence and release guarantees hold. Repeat incrementally as later domains supply requirements. |
+| Content Harness and Content Director | Requires a runtime that can host another scoped role and proven shared contracts for the workflow. Validate content-specific review and publication policies. |
+| Product Management and Experimentation | Build on scoped roles and validated artifact and gate contracts. Add hypotheses, metric definitions, experiment review and result analysis. |
+| Marketing and Growth | Build on product and experiment evidence where applicable. Add campaign workflows and scoped Marketing Lead / CMO and Growth and Experimentation Lead roles. |
+| Cross-domain orchestration | Requires at least two independently verified domain workflows and explicit cross-domain contracts for handoffs, approvals, budgets and effects. |
+| Executive management layer | After cross-domain orchestration, add executive roles with explicit decision rights, portfolio context and auditable delegation. |
+
+## Architectural boundaries
+
+These are logical responsibilities in one codebase. Keep the existing
+module layout through the supervised work and initial autonomous SDLC
+implementation. Establish shared interfaces incrementally from proven
+requirements in the second and later workflows.
+
+| Layer | Responsibility |
+|---|---|
+| Shared Harness Core | Candidate mechanisms for deterministic workflow execution, durable state and recovery, agent execution, artifact lifecycle, feedback and retry, quality gate evaluation, human approvals, context, model routing, budgets, policy enforcement, observability and tool permissions. |
+| Management Agent Runtime | Interactive sessions, project and domain context, role definitions, permissions and tool capabilities. Delegate workflow actions to validated operator interfaces. |
+| Domain-specific workflows, roles and policies | Define workflows, stage contracts, artifact meanings, evaluation criteria, gate and approval policies, remediation rules, management roles and tools. SDLC owns OpenSpec handoffs and source, candidate and Release invariants. |
+| Execution adapters | Translate a scoped request into one attempt and return attributable results and supported effect observations. OpenCode is the initial execution path. Herdr has a separate supervised adapter milestone. |
+| Target projects | Supply project-local requirements, artifacts, repository state, configuration and designated approvers. Bind access, decisions and evidence to the selected project and run. |
+
+### Invariants and baseline controls
+
+- Keep workflow definitions independent of coding agents and model providers.
+  Use OpenSpec as the SDLC source of requirements and retain independent
+  UX/UI design review wherever it applies.
+- Keep strict, fail-closed SDLC classification and create/reload validation.
+  Reserved stage, role, artifact, check and policy markers retain their SDLC
+  meaning. Require trusted deterministic checks and independent verification
+  of the active candidate at Release boundaries. Apply these guarantees at
+  every new orchestration entry point and any future shared interface.
+- Retain direct access to verified originals, independent QA and review
+  evidence, and evidence-bound human decisions. Treat project files,
+  feedback and model output as untrusted input. Enforce least privilege
+  and the qualified restricted-worker boundary.
+- Before unattended or concurrent execution, close execution hardening (M3). Bound
+  subprocess output, resource use and execution time. Enforce persisted
+  retry and remediation allowances and explicit run execution budgets.
+  Check the remaining allowance before dispatch.
+- Keep durable, sanitized audit evidence for transitions, decisions,
+  artifact provenance, budget consumption, holds and stop reasons. Record
+  role, model, duration and available usage and cost evidence. Preserve
+  structured adapter errors, including error type and reference when supplied.
+
+### Deferred work
+
+- [Herdr execution adapter](../openspec/changes/add-herdr-execution-adapter/proposal.md).
+  Verify the supervised single-prompt contract and document the earlier
+  smoke test as a separate milestone. The OpenCode loop can ship independently.
+  Unattended Herdr requires equivalent isolation, scoped credentials, effect
+  evidence, bounded output and resource limits.
+- Parallel scheduling and Git worktrees follow verified sequential
+  execution. Before concurrent source writes, qualify isolated worktrees
+  and verify non-overlapping ownership, aggregate budgets, effect handling
+  and deterministic Integration. Apply the same approval and quality gates.
+- Defer generalized approval feedback (F-E2E-01), planner prose validation,
+  broader remediation routes and automatic model escalation until their
+  policies and provenance are specified. Continue with the
+  [documented role-based model selection](README.md#model-routing).
+  Complexity-based selection remains future work.
+- Add aggregate telemetry, dashboards, richer cost attribution and broader
+  CI/CD integration after baseline controls and the initial live pilot.
+  Trusted Quality Gate and Release Approval are part of the initial lifecycle.
+
+See the separate [Learning Platform product roadmap](../docs/learning-platform-roadmap.md)
+for the milestones carried forward to the future product repository.
+
+## Recommended next implementation step
+
+Resume task 2.1 of the approved supervised change. Qualify the restricted
+worker on disposable WSL data with fake credentials. Record filesystem,
+process and network containment evidence and OpenCode preflight prerequisites,
+then obtain independent Stage 2 acceptance. The task tracker records that
+Bubblewrap and a container runtime were absent from the checked environment.
+Keep live dispatch blocked until qualification and required approvals are
+recorded. Continue with effect holds, retries and feedback in the approved
+dependency order after Stage 2 acceptance.
 
 ## Maintaining this roadmap
 
-Work on one milestone at a time. Implement it in tested increments and update this roadmap and the related OpenSpec tasks as work is verified. After each completed milestone, suggest a Conventional Commit message and leave the commit to the maintainer.
+Implement milestones in tested increments and record significant architecture
+decisions in OpenSpec before implementation. Update this roadmap as evidence
+is verified. During supervised runs, record task-level progress in run state
+and mapped verification reports. The operator reconciles the editable OpenSpec
+task tracker after closure and preserves all bound evidence. After completing
+a milestone, suggest a Conventional Commit message for the maintainer.
