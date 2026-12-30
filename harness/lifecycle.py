@@ -10,21 +10,26 @@ from hashlib import sha256
 from pathlib import Path
 from sqlite3 import Row
 
-from .artifacts import ArtifactBinding
+from .attempt_artifacts import canonical_path, input_path, logical_output_path, output_paths, receipt_directory
 from .execution import ExecutionStatus, validate_execution_evidence
 from .plan_authority import PlanAuthority, PlannedStage
 from .project_state import RunStateError
 from .workflow import REVIEW_RESPONSE
 
-GATE_PASS_VERSION = 1
+GATE_PASS_VERSION = 2
 _APPROVAL_FIELDS = {"approval", "pending_approval", "approval_history", "approval_invalidation"}
+
+
+def agent_acquisition(stage: PlannedStage) -> str:
+    return "controlled-review" if stage.output_contract == REVIEW_RESPONSE else "workspace"
 
 
 class RecordKind(StrEnum):
     START = "attempt_started"
     GATE_PASS = "gate_pass"
     GATE_NEGATIVE = "gate_negative"
-    REVIEW_PUBLICATION = "review_publication"
+    DISPATCH = "worker_dispatch"
+    PUBLICATION = "artifact_publication"
     OUTCOME = "attempt_outcome"
     HOLD = "effect_hold"
     APPROVAL_PENDING = "approval_pending"
@@ -132,7 +137,7 @@ def _loads(value: str) -> object:
 
 def _valid_file_records(files: object, *, allow_missing: bool = False) -> bool:
     return isinstance(files, dict) and bool(files) and all(
-        isinstance(path, str) and path and not Path(path).is_absolute() and ".." not in Path(path).parts
+        isinstance(path, str) and canonical_path(path, internal=True)
         and (allow_missing and digest is None or isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest))
         for path, digest in files.items()
     )
@@ -170,6 +175,10 @@ def _validate_approval_evidence(run_id: str, stage: PlannedStage, evidence: dict
         raise ValueError("invalid approval decision")
     artifacts = _validate_artifact_records(evidence["artifacts"], stage.outputs if decision == "approve" else ())
     if artifacts:
+        directory = receipt_directory(run_id, evidence["receipt_id"])
+        if any(not Path(path).is_relative_to(directory)
+               for item in artifacts.values() for path in item["files"]):
+            raise ValueError("receipt evidence differs from its reserved directory")
         content = receipt_content(run_id, stage.id, approval["review_id"], inputs, approval["operator"])
         digest = sha256(content.encode()).hexdigest()
         if any(artifact["kind"] != "files" or set(artifact["files"].values()) != {digest}
@@ -207,7 +216,9 @@ def _validate_approval_record(run_id: str, stage: PlannedStage, record: StageRec
         raise ValueError("invalid approval stage status")
     if "pending_approval" in saved:
         pending = _object(saved["pending_approval"])
-        if record.status is StageStatus.REJECTED or set(pending) != {"approval", "inputs", "artifacts", "receipt"}:
+        if record.status is StageStatus.REJECTED or set(pending) != {
+            "approval", "inputs", "artifacts", "receipt", "receipt_id", "originals",
+        }:
             raise ValueError("invalid pending approval")
         _validate_approval_evidence(run_id, stage, pending, "approve")
         approval = pending["approval"]
@@ -222,12 +233,55 @@ def _gate_pass(
     if value is None:
         raise ValueError("No trusted passing result was recorded for this attempt")
     result = _object(value)
-    if (result.keys() != {"attempt_id", "artifacts", "version"}
-            or type(result["version"]) is not int or result["version"] != GATE_PASS_VERSION):
+    if (result.keys() - {"handoff"} != {"attempt_id", "artifacts", "version", "run_id", "stage_id", "iteration", "operation",
+                         "inputs", "originals", "links", "checkout", "destinations", "owner", "execution", "outcome",
+                         "reused_originals"}
+            or type(result["version"]) is not int or result["version"] != GATE_PASS_VERSION
+            or type(result["iteration"]) is not int):
         raise ValueError("Unsupported gate pass evidence format")
     if not attempt_id or result["attempt_id"] != attempt_id:
         raise ValueError("Gate pass does not match the recorded attempt")
+    requires_handoff = stage.kind == "agent" and agent_acquisition(stage) == "workspace"
+    if ("handoff" in result) != requires_handoff:
+        raise ValueError("Publication differs from the required output acquisition method")
+    if requires_handoff:
+        handoff = _object(result["handoff"])
+        if (handoff.keys() != {"capture", "source_delta"} or not isinstance(handoff["capture"], str)
+                or not re.fullmatch(r"[0-9a-f]{64}", handoff["capture"])):
+            raise ValueError("Invalid sealed workspace handoff identity")
+        delta = _object(handoff["source_delta"])
+        if (delta and not stage.modifies_source) or any(op not in ("add", "edit", "delete") for op in delta.values()):
+            raise ValueError("Invalid sealed workspace source delta")
     return _validate_artifact_records(result["artifacts"], stage.outputs)
+
+
+def publication_manifest(run: RunSnapshot, stage: PlannedStage, attempt_id: str, start: Mapping,
+                         outputs: dict, execution: object, *, handoff: Mapping | None = None) -> dict:
+    dispatch = start.get("dispatch")
+    if (handoff is not None) != (dispatch is not None and dispatch["acquisition"] == "workspace"):
+        raise ValueError("Publication differs from the dispatched output acquisition method")
+    return {
+        "version": GATE_PASS_VERSION, "run_id": run.id, "stage_id": stage.id, "attempt_id": attempt_id,
+        "iteration": run.iteration, "operation": attempt_id, "outcome": "succeeded",
+        "owner": dispatch["worker"] if dispatch else "runner",
+        "artifacts": outputs, "execution": execution,
+        **({"handoff": dict(handoff)} if handoff is not None else {}),
+        **{key: start[key] for key in ("inputs", "originals", "links", "checkout", "destinations", "reused_originals")},
+    }
+
+
+def _validate_originals(run: RunSnapshot, stage: PlannedStage, payload: dict) -> None:
+    originals = _validate_artifact_records(payload["originals"], stage.required_artifacts)
+    for name, item in payload["inputs"].items():
+        expected = item
+        if item["kind"] == "files" and payload["links"][name] is None:
+            expected = {**item, "files": {
+                input_path(run.id, path, digest).as_posix(): digest for path, digest in item["files"].items()
+            }}
+            if set(item["files"]) != set(run.artifact_mapping[name]["paths"]):
+                raise ValueError(f"external input {name!r} differs from the fixed binding")
+        if originals[name] != expected:
+            raise ValueError(f"invalid original binding for {name!r}")
 
 
 def _validate_outcome(
@@ -323,6 +377,7 @@ def _replay(
     approval_uses: set[str] = set()
     used_attempts: set[str] = set()
     retry_slots: set[tuple[int, str]] = set()
+    receipt_ids: set[str] = set()
     holds: set[str] = set()
     run = RunSnapshot(run_id, root, authority.stages, authority.skipped, mapping, refs, stages, False,
                       authority.contract, authority.scope, authority.baseline, authority.ownership, authority.policy,
@@ -407,7 +462,8 @@ def _replay(
             raise ValueError(f"execution record after terminal outcome: {stage_id!r}")
 
         if kind is RecordKind.START:
-            _shape(payload, "inputs", "links", "starting_outputs", "checkout", "destinations", "claim")
+            _shape(payload, "inputs", "originals", "links", "starting_outputs", "checkout", "destinations", "claim",
+                   "reused_originals")
             if (not _nonblank(attempt_id) or attempt_id in used_attempts or open_attempt is not None or holds
                     or stage.kind == "approval" or run.next_stage() != stage or record.status is not StageStatus.PENDING):
                 raise ValueError(f"invalid execution order or overlapping attempt for {stage_id!r}")
@@ -417,6 +473,7 @@ def _replay(
                 raise ValueError("invalid or repeated authorization claim")
             _check_prerequisites(run, stage)
             _validate_inputs(run, stage, payload)
+            _validate_originals(run, stage, payload)
             checkout = payload["checkout"]
             if (checkout is None and run.baseline is not None) or (checkout is not None and (
                 not isinstance(checkout, str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", checkout)
@@ -425,7 +482,7 @@ def _replay(
             for name, item in payload["inputs"].items():
                 if payload["links"][name] is not None and item["kind"] == "revision" and item["revision"] != checkout:
                     raise ValueError("attempt checkout differs from its input producer revision")
-            destinations = {name: run.artifact_mapping[name].get("paths", []) for name in stage.outputs}
+            destinations = output_paths(run.id, attempt_id, run.artifact_mapping, stage.outputs)
             if payload["destinations"] != destinations:
                 raise ValueError("attempt destinations differ from the fixed plan")
             starting = _object(payload["starting_outputs"])
@@ -434,14 +491,19 @@ def _replay(
                     _valid_file_records(files, allow_missing=True) for files in starting.values()):
                 raise ValueError("invalid starting output evidence")
             for name in file_outputs:
-                binding = ArtifactBinding.parse(name, run.artifact_mapping[name])
-                expected = {path.relative_to(root).as_posix() for path in binding.resolve(root, name)}
-                if starting[name].keys() != expected:
+                if starting[name] != dict.fromkeys(destinations[name]):
                     raise ValueError(f"starting output paths differ from the fixed binding for {name!r}")
+            reused = _object(payload["reused_originals"])
+            expected_reused = {name for name in stage.outputs if run.artifact_mapping[name].get("reuse_original")}
+            if reused.keys() != expected_reused or any(
+                not _valid_file_records(files) or files.keys() != set(run.artifact_mapping[name]["paths"])
+                for name, files in reused.items()
+            ):
+                raise ValueError("invalid reused original bindings")
             approval_uses.update(prior.id for prior in run.prerequisites(stage) if prior.kind == "approval")
             used_attempts.add(attempt_id)
             stages[stage_id] = StageRecord(StageStatus.IN_PROGRESS, attempt_id, {
-                "inputs": payload["inputs"], "starting_outputs": starting, "checkout": checkout,
+                **{key: value for key, value in payload.items() if key != "claim"},
             }, started_order=sequence)
             open_attempt = (stage_id, attempt_id)
             claim = None
@@ -456,13 +518,23 @@ def _replay(
             _check_prerequisites(run, stage)
             evidence = _object(payload["evidence"])
             _validate_inputs(run, stage, {**evidence, "links": payload["links"]})
+            _validate_originals(run, stage, {**evidence, "links": payload["links"]})
+            if evidence["artifacts"]:
+                directory = receipt_directory(run.id, evidence["receipt_id"])
+                if any(set(item["files"]) != {
+                    (directory / raw).as_posix() for raw in mapping[name]["paths"]
+                } for name, item in evidence["artifacts"].items()):
+                    raise ValueError("approval outputs differ from their receipt reservation")
             pending = record.evidence.get("pending_approval")
             if kind is RecordKind.APPROVAL_PENDING:
-                if pending:
+                receipt_id = evidence.get("receipt_id")
+                if pending or receipt_id in receipt_ids:
                     raise ValueError("conflicting pending approval")
+                receipt_directory(run.id, receipt_id)
+                receipt_ids.add(receipt_id)
                 updated = replace(record, evidence={**record.evidence, "pending_approval": evidence})
             else:
-                _shape(evidence, "approval", "inputs", "artifacts")
+                _shape(evidence, "approval", "inputs", "artifacts", "receipt_id", "originals")
                 approved = evidence["approval"]["decision"] == "approve"
                 if approved and (pending is None or any(evidence[key] != pending[key] for key in evidence)):
                     raise ValueError("approval does not match its pending decision")
@@ -471,7 +543,7 @@ def _replay(
                 history = list(record.evidence.get("approval_history", []))
                 if "approval" in record.evidence:
                     history.append({key: record.evidence[key] for key in (
-                        "approval", "inputs", "artifacts", "approval_invalidation",
+                        "approval", "inputs", "artifacts", "approval_invalidation", "receipt_id", "originals",
                     ) if key in record.evidence})
                 if history:
                     evidence["approval_history"] = history
@@ -494,16 +566,28 @@ def _replay(
             if not _nonblank(payload["reason"]) or attempt_id in holds or stage.kind != "agent":
                 raise ValueError("invalid project effect hold")
             holds.add(attempt_id)
-        elif kind in (RecordKind.GATE_PASS, RecordKind.GATE_NEGATIVE, RecordKind.REVIEW_PUBLICATION):
+        elif kind is RecordKind.DISPATCH:
+            _shape(payload, "operation", "worker", "acquisition", "workspace")
+            if (stage.kind != "agent" or "dispatch" in evidence or attempt_id in holds
+                    or payload["operation"] != attempt_id or not isinstance(payload["worker"], str)
+                    or not re.fullmatch(r"[0-9a-f]{64}", payload["worker"])
+                    or payload["acquisition"] != agent_acquisition(stage)):
+                raise ValueError("invalid worker dispatch")
+            workspace = payload["workspace"]
+            if payload["acquisition"] == "workspace":
+                _shape(workspace, "inputs", "unit", "intent")
+                for key, pattern in (("inputs", r"[0-9a-f]{64}"), ("intent", r"[0-9a-f]{64}"),
+                                     ("unit", r"harness-worker-[0-9a-f]{32}\.service")):
+                    if not isinstance(workspace[key], str) or not re.fullmatch(pattern, workspace[key]):
+                        raise ValueError("invalid workspace dispatch identity")
+            elif workspace is not None:
+                raise ValueError("controlled review dispatch cannot reserve a workspace capture")
+            stages[stage_id] = replace(record, evidence={**evidence, "dispatch": payload})
+        elif kind in (RecordKind.GATE_PASS, RecordKind.GATE_NEGATIVE, RecordKind.PUBLICATION):
             key = kind.value
-            if evidence.keys() & {"gate_pass", "gate_negative", "review_publication"}:
+            if evidence.keys() & {"gate_pass", "gate_negative", "artifact_publication"} or attempt_id in holds:
                 raise ValueError("duplicate or incompatible execution checkpoint")
-            if kind is RecordKind.GATE_PASS:
-                if stage.kind != "deterministic_gate":
-                    raise ValueError("unexpected gate pass")
-                outputs = _gate_pass(payload, stage, attempt_id)
-                _validate_output_bindings(run, outputs, evidence["starting_outputs"], source="checkpoint")
-            elif kind is RecordKind.GATE_NEGATIVE:
+            if kind is RecordKind.GATE_NEGATIVE:
                 _shape(payload, "version", "inputs", "links")
                 if (stage.id != "quality-gate" or stage.kind != "deterministic_gate"
                         or type(payload["version"]) is not int or payload["version"] != GATE_PASS_VERSION
@@ -511,15 +595,21 @@ def _replay(
                     raise ValueError("invalid negative gate checkpoint")
                 _validate_inputs(run, stage, payload)
             else:
-                if stage.output_contract != REVIEW_RESPONSE:
-                    raise ValueError("unexpected review publication")
-                publication = _validate_artifact_records(payload, stage.outputs)
-                starting = evidence["starting_outputs"]
-                if set(starting) != set(publication) or any(
-                    item["kind"] != "files" or len(item["files"]) != 1
-                    or starting[name] != dict.fromkeys(item["files"]) for name, item in publication.items()
-                ):
-                    raise ValueError("invalid review publication paths")
+                outputs = _gate_pass(payload, stage, attempt_id)
+                _validate_output_bindings(run, outputs, evidence["starting_outputs"], source="checkpoint")
+                for name, files in evidence["reused_originals"].items():
+                    if files != {logical_output_path(path): digest for path, digest in outputs[name]["files"].items()}:
+                        raise ValueError("checkpoint differs from its reused original")
+                execution = payload["execution"]
+                if kind is RecordKind.GATE_PASS:
+                    if stage.kind != "deterministic_gate" or execution is not None:
+                        raise ValueError("unexpected gate pass")
+                elif (stage.kind != "agent" or "dispatch" not in evidence
+                      or validate_execution_evidence(execution) is not ExecutionStatus.SUCCESS):
+                    raise ValueError("agent publication lacks attributable completion")
+                if payload != publication_manifest(run, stage, attempt_id, evidence, outputs, execution,
+                                                   handoff=payload.get("handoff")):
+                    raise ValueError("checkpoint differs from the recorded attempt")
             stages[stage_id] = replace(record, evidence={**evidence, key: payload})
         elif kind is RecordKind.OUTCOME:
             _shape(payload, "status", "evidence", "resolution", "failure_kind")
@@ -536,8 +626,6 @@ def _replay(
                 if (not _nonblank(resolution["operator"]) or resolution["prior_work_stopped"] is not True
                         or not _recorded_at(resolution["recorded_at"])):
                     raise ValueError("invalid interruption resolution")
-                if status is StageStatus.SUCCEEDED and stage.kind == "agent":
-                    raise ValueError("Agent recovery requires verified completion and effect evidence")
                 if status not in (StageStatus.SUCCEEDED, StageStatus.STOPPED):
                     raise ValueError("interruption resolution conflicts with the attempt outcome")
             failure_kind = payload["failure_kind"]
@@ -549,8 +637,12 @@ def _replay(
                 _validate_output_bindings(run, outputs, evidence["starting_outputs"], source="outcome")
                 if stage.kind == "deterministic_gate" and _gate_pass(evidence.get("gate_pass"), stage, attempt_id) != outputs:
                     raise ValueError("saved gate pass differs from output evidence")
-                if stage.output_contract == REVIEW_RESPONSE and evidence.get("review_publication") != outputs:
-                    raise ValueError("saved review publication differs from output evidence")
+                if stage.kind == "agent":
+                    publication = evidence.get("artifact_publication")
+                    if publication is None:
+                        raise ValueError("Agent recovery and completion require a sealed publication")
+                    if publication["artifacts"] != outputs or publication["execution"] != result.get("execution"):
+                        raise ValueError("saved agent publication differs from outcome evidence")
                 run.producer_records[stage_id] = sequence
             else:
                 if failure_kind not in ("terminal", "technical", "product"):
@@ -562,7 +654,7 @@ def _replay(
                     raise ValueError("unverified external effects require a project hold")
                 if status is StageStatus.STOPPED and (resolution is None or result or failure_kind != "terminal"):
                     raise ValueError("invalid stopped attempt")
-                if status is not StageStatus.STOPPED and evidence.keys() & {"gate_pass", "review_publication"}:
+                if status is not StageStatus.STOPPED and evidence.keys() & {"gate_pass", "artifact_publication"}:
                     raise ValueError("attempt outcome conflicts with its positive checkpoint")
                 terminal = True
                 run = replace(run, stopped=status is StageStatus.STOPPED)

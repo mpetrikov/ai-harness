@@ -5,7 +5,6 @@ import json
 from dataclasses import asdict
 from pathlib import Path
 
-from .artifacts import ArtifactBinding
 from .checks import SDLC_CHECKS
 from .orchestration import AdvanceStatus, SequentialOrchestrator, decide_approval, inspect_approval
 from .planning import MODES, Plan, build_plan
@@ -80,7 +79,7 @@ def _run_command(args: argparse.Namespace) -> int:
     store = RunStore(args.project_root)
     if args.run_command == "create":
         plan = build_plan(load_workflow(), "opencode", args.scope or ())
-        mapping = _read_mapping(args.artifact_map, store.project_root, plan)
+        mapping = _read_mapping(args.artifact_map)
         ownership = json.loads(args.ownership.read_text(encoding="utf-8")) if args.ownership else {}
         if not isinstance(ownership, dict):
             raise ValueError("Ownership declarations must be a JSON object")
@@ -107,22 +106,10 @@ def _run_command(args: argparse.Namespace) -> int:
     return 0 if result.status in {AdvanceStatus.COMPLETED, AdvanceStatus.RUN_COMPLETE} else 1
 
 
-def _read_mapping(path: Path, root: Path, plan: Plan) -> dict[str, object]:
+def _read_mapping(path: Path) -> dict[str, object]:
     mapping = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(mapping, dict):
         raise ValueError("Artifact mapping must be a JSON object")
-    stages = [stage for group in plan.groups for stage in group]
-    active = {stage.id for stage in stages}
-    known = set()
-    for stage in stages:
-        known.update(stage.required_artifacts, stage.outputs)
-        for dependency, artifacts in stage.conditional_dependencies.items():
-            if dependency in active:
-                known.update(artifacts)
-    for name, value in mapping.items():
-        if name not in known:
-            raise ValueError(f"Unknown artifact ID for this plan: {name!r}")
-        ArtifactBinding.parse(name, value).resolve(root, name)
     return mapping
 
 

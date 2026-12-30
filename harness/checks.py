@@ -4,7 +4,7 @@ import json
 from hashlib import sha256
 
 from .artifacts import (
-    ArtifactError, ArtifactEvidence, GitRevisions, publish_file, publish_new_file, require_distinct_files,
+    ArtifactError, ArtifactEvidence, GitRevisions, publish_new_file,
 )
 from .orchestration import CheckContext, CheckHandler, CheckResult
 from .stage_evidence import REPORTS, artifact_binding, saved_report_passed
@@ -37,9 +37,15 @@ def _integration(context: CheckContext) -> CheckResult:
                 evidence = context.inputs.get(name)
                 if evidence is None or not evidence.files:
                     raise ArtifactError(f"Integration requires recorded file evidence for {name!r}")
-                if name.endswith("-changes") and not evidence.files.keys() <= changed:
+                [producer] = [stage for stage in context.run.plan if name in stage.outputs]
+                record = context.run.stages[producer.id]
+                retained = dict(zip(artifact_binding(context.run, name).paths, (
+                    evidence.files[path] for path in record.evidence["destinations"][name]
+                ), strict=True))
+                source_delta = record.evidence["artifact_publication"]["handoff"]["source_delta"]
+                if not (retained.keys() & source_delta.keys()) <= changed:
                     raise ArtifactError(f"Candidate lacks declared {name!r} changes from the source baseline")
-                git.verify_tree_files(revision, name, evidence.files)
+                git.verify_tree_files(revision, name, retained)
     published = {}
     if diff_id in context.output_paths:
         paths = context.output_paths[diff_id]
@@ -48,16 +54,6 @@ def _integration(context: CheckContext) -> CheckResult:
             raise ArtifactError("Bind code-review-diff to one new, Git-ignored file")
         [path] = paths
         relative = path.relative_to(context.project_root)
-        if binding.paths != (relative.as_posix(),) or "\\" in relative.as_posix():
-            raise ArtifactError("code-review-diff uses a path alias or symbolic link")
-        protected = tuple(
-            other_path for name in context.run.artifact_mapping if name != diff_id
-            for other_path in artifact_binding(context.run, name).resolve(context.project_root, name)
-        )
-        require_distinct_files({diff_id: paths}, protected=protected)
-        if any(path in other.parents or other in path.parents for other in protected):
-            raise ArtifactError("code-review-diff overlaps another artifact")
-        git.require_ignored(relative)
         patch = git.tree_diff(baseline, revision)
         header = f"Baseline: {baseline}\nCandidate: {revision}\n\n".encode("ascii")
         content = header + (patch or b"No committed tree differences.\n")
@@ -88,8 +84,8 @@ def _quality_gate(context: CheckContext) -> CheckResult:
     content = (json.dumps({
         "passed": True, "revision": revision, "checks": sorted(applicable), "attempt_id": context.attempt_id,
     }) + "\n").encode()
-    publish_file(path, content)
     relative = path.relative_to(context.project_root).as_posix()
+    publish_new_file(context.project_root, path.relative_to(context.project_root), content)
     evidence = ArtifactEvidence("files", files={relative: sha256(content).hexdigest()})
     return CheckResult(True, published={"quality-gate-evidence": evidence})
 

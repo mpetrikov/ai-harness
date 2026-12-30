@@ -5,10 +5,106 @@ import sqlite3
 import subprocess
 from contextlib import closing, contextmanager
 from dataclasses import replace
-from unittest.mock import patch
+from hashlib import sha256
+from pathlib import Path
+from unittest.mock import Mock, patch
 
+from harness.attempt_artifacts import attempt_directory, read_file
 from harness.planning import Plan
-from harness.workflow import SDLC_CONTRACT
+from harness.execution import ExecutionRequest, ExecutionResult, ExecutionStatus, execution_evidence
+from harness.lifecycle import StageStatus
+from harness.restricted_worker import RestrictedWorker, WorkspaceCompletion
+from harness.run_state import RunExecution
+from harness.trusted_import import source_binding
+from harness.workflow import REVIEW_RESPONSE, SDLC_CONTRACT
+
+_OFFLINE_WORKER = sha256(b"offline-in-process-fixture").hexdigest()
+_dispatch = RunExecution._dispatch_agent
+_seal = RunExecution._seal_agent
+
+
+def _dispatch_fixture(execution, adapter, request):
+    if execution._stage.output_contract != REVIEW_RESPONSE and execution._workspace is None:
+        execution._prepare_workspace_handoff(_OFFLINE_WORKER, {})
+    return _dispatch(execution, adapter, request)
+
+
+def _seal_fixture(execution, worker=None):
+    if worker is not None or execution._workspace is None:
+        return _seal(execution, worker)
+    run, stage = execution.snapshot, execution._stage
+    handoff = execution._workspace
+    staging = run.project_root / attempt_directory(run.id, handoff.attempt) / "staging"
+    files = {f"source/{path}": (data, mode) for path, data, mode in handoff.source}
+    staged = []
+    for name, paths in execution.output_paths.items():
+        if name in execution._evidence["reused_originals"]:
+            continue
+        for path in paths:
+            raw = path.relative_to(staging).as_posix()
+            prefix = "source" if source_binding(run, stage, name, raw) else "output"
+            # A missing source fixture can carry forward verified start bytes.
+            if prefix == "source" and not path.exists() and f"source/{raw}" in files:
+                continue
+            content = read_file(run.project_root, path.relative_to(run.project_root).as_posix(), internal=True)
+            files[f"{prefix}/{raw}"] = (content, 0o644)
+            staged.append(path)
+    handoff.directory.mkdir()
+    (handoff.directory / "intent.json").write_bytes(handoff.intent_bytes())
+    captured = {}
+    directories = {"output"}
+    if handoff.writer:
+        directories.add("source")
+    for index, (path, (data, mode)) in enumerate(files.items()):
+        directories.update(parent.as_posix() for parent in Path(path).parents if parent != Path("."))
+        blob = f"blob-{index}"
+        (handoff.directory / blob).write_bytes(data)
+        captured[path] = {"blob": blob, "size": len(data), "mode": mode, "sha256": sha256(data).hexdigest()}
+    metadata = json.dumps({"files": captured, "directories": sorted(directories), "errors": []}).encode()
+    (handoff.directory / "capture.json").write_bytes(metadata)
+    for path in staged:
+        path.unlink()
+    worker = object.__new__(RestrictedWorker)
+    worker._completed_handoff = WorkspaceCompletion(handoff, sha256(metadata).hexdigest())
+    return _seal(execution, worker)
+
+
+def offline_workers(case, *adapter_types):
+    """Exercise the handoff with in-process test doubles and no worker or provider."""
+    case.enterContext(patch("harness.attempt_artifacts.admitted_worker_identity", side_effect=lambda adapter:
+                            _OFFLINE_WORKER if isinstance(adapter, (Mock, *adapter_types)) else None))
+    case.enterContext(patch("harness.attempt_artifacts.verified_worker_effects",
+                            side_effect=lambda worker, *handoff: worker == _OFFLINE_WORKER))
+    case.enterContext(patch.object(RunExecution, "_dispatch_agent", _dispatch_fixture))
+    case.enterContext(patch.object(RunExecution, "_seal_agent", _seal_fixture))
+
+
+def saved_file(store, run, stage, artifact):
+    item = store.inspect(run.id).stages[stage].evidence["artifacts"][artifact]
+    [path] = item["files"]
+    return store.project_root / path
+
+
+def staged_file(request, artifact):
+    data = json.loads(request.prompt.split("\n\n", 1)[1])
+    [path] = data["expected_file_outputs"][artifact]
+    return request.cwd / path
+
+
+def finish_offline_agent(execution):
+    def produce(_):
+        for name, paths in execution.output_paths.items():
+            for path in paths:
+                path.write_text(f"Produced {name}")
+        return ExecutionResult(ExecutionStatus.SUCCESS, 0.1)
+
+    adapter = Mock()
+    adapter.execute.side_effect = produce
+    with (patch("harness.attempt_artifacts.admitted_worker_identity", return_value=_OFFLINE_WORKER),
+          patch("harness.attempt_artifacts.verified_worker_effects", return_value=True)):
+        result = _dispatch_fixture(execution, adapter, ExecutionRequest("fixture", "", execution.snapshot.project_root, 1))
+        _seal_fixture(execution)
+        execution.finish(StageStatus.SUCCEEDED, {"execution": execution_evidence(result)})
 
 
 def git(root, *args):
@@ -35,8 +131,12 @@ def bindings(plan):
             *(name for dep, inputs in item.conditional_dependencies.items() if dep in active for name in inputs),
         )
     }
+    source_paths = {
+        f"{scope}-{suffix}": f"{directory}/{scope}/{name}" for scope in ("backend", "frontend")
+        for suffix, directory, name in (("changes", "src", "implementation.py"), ("unit-tests", "tests", "test_unit.py"))
+    }
     return {name: ({"kind": "revision"} if name in {"source-baseline", "integrated-revision"}
-                   else {"kind": "files", "paths": [f"records/{name}"]}) for name in sorted(names)}
+                   else {"kind": "files", "paths": [source_paths.get(name, f"records/{name}")]}) for name in sorted(names)}
 
 
 def writer_ownership(plan):
@@ -87,7 +187,7 @@ def replace_record(store, run_id, stage_id, kind, transform):
 
 def insert_record(store, run, kind, stage=None, attempt=None, *, iteration=0, **payload):
     if kind == "attempt_started":
-        payload = {"checkout": None, "destinations": {}, **payload}
+        payload = {"checkout": None, "destinations": {}, "originals": {}, "reused_originals": {}, **payload}
     with tamper(store) as db:
         db.execute(
             """INSERT INTO history (run_id, sequence, kind, iteration, stage_id, attempt_id, payload)

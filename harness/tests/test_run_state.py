@@ -22,7 +22,7 @@ from harness.run_state import (
     StageStatus,
 )
 from harness.workflow import Stage, load_workflow
-from harness.tests.state_fixtures import bindings, init_git, insert_record, writer_ownership
+from harness.tests.state_fixtures import bindings, finish_offline_agent, init_git, insert_record, offline_workers, writer_ownership
 
 
 _CHILD = """
@@ -31,6 +31,7 @@ import sys
 from pathlib import Path
 from harness.run_state import RunStore, StageStatus
 from harness.execution import ExecutionResult, ExecutionStatus, execution_evidence
+from harness.tests.state_fixtures import finish_offline_agent
 
 with RunStore(Path(sys.argv[1])).execution(sys.argv[2]) as execution:
     attempt_id = execution.start("requirements")
@@ -38,9 +39,7 @@ with RunStore(Path(sys.argv[1])).execution(sys.argv[2]) as execution:
         os._exit(0)
     print(attempt_id, flush=True)
     sys.stdin.readline()
-    for name in ("proposal", "spec", "criteria"):
-        (Path(sys.argv[1]) / "docs" / f"{name}.md").write_text("Produced " + name)
-    execution.finish(StageStatus.SUCCEEDED, {"execution": execution_evidence(ExecutionResult(ExecutionStatus.SUCCESS, 1))})
+    finish_offline_agent(execution)
     print("committed", flush=True)
     sys.stdin.readline()
 """
@@ -62,9 +61,6 @@ class RunStateTests(unittest.TestCase):
             init_git(project)
         (project / "docs").mkdir(exist_ok=True)
         (project / "request.md").write_text("Request", encoding="utf-8")
-        (project / "docs/proposal.md").write_text("Proposal", encoding="utf-8")
-        (project / "docs/spec.md").write_text("Specification", encoding="utf-8")
-        (project / "docs/criteria.md").write_text("Criteria", encoding="utf-8")
         return store.create(
             self.plan,
             artifact_mapping={
@@ -240,6 +236,7 @@ class RunStateTests(unittest.TestCase):
         return line
 
     def test_project_lock_spans_external_work_and_commit_across_runs(self):
+        offline_workers(self)
         first, second = self.create(), self.create()
         alias = self.root.with_name("alias")
         alias.symlink_to(self.root, target_is_directory=True)
@@ -256,9 +253,7 @@ class RunStateTests(unittest.TestCase):
                     self.fail("second run acquired the same project lock")
             with other.execution(isolated.id) as execution:
                 execution.start("requirements")
-                for name in ("proposal", "spec", "criteria"):
-                    (other.project_root / "docs" / f"{name}.md").write_text("Isolated run " + name)
-                execution.finish(StageStatus.SUCCEEDED, {"execution": execution_evidence(ExecutionResult(ExecutionStatus.SUCCESS, 1))})
+                finish_offline_agent(execution)
             process.stdin.write("\n")
             process.stdin.flush()
             self.assertEqual(self.receive(process), "committed")
@@ -271,9 +266,7 @@ class RunStateTests(unittest.TestCase):
             self.assertEqual(process.wait(timeout=5), 0)
         with alias_store.execution(second.id) as execution:
             execution.start("requirements")
-            for name in ("proposal", "spec", "criteria"):
-                (self.root / "docs" / f"{name}.md").write_text("Second run " + name)
-            execution.finish(StageStatus.SUCCEEDED, {"execution": execution_evidence(ExecutionResult(ExecutionStatus.SUCCESS, 1))})
+            finish_offline_agent(execution)
 
     def test_crash_releases_lock_but_unverified_resolution_cannot_clear_hold(self):
         first, second = self.create(), self.create()

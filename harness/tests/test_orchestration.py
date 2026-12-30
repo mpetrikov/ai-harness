@@ -15,6 +15,7 @@ from harness.__main__ import main
 from harness.artifacts import ArtifactError, capture_files
 from harness.checks import SDLC_CHECKS
 from harness.execution import ExecutionResult, ExecutionStatus
+from harness.lifecycle import GATE_PASS_VERSION
 from harness.opencode import OpenCodeAdapter
 from harness.orchestration import (
     AdvanceStatus, CheckResult, SequentialOrchestrator, decide_approval, inspect_approval,
@@ -23,7 +24,7 @@ from harness.planning import Plan, build_plan
 from harness.run_state import RunExecution, RunStateError, RunStore, StageStatus
 from harness.workflow import Stage, load_workflow
 
-from .state_fixtures import bindings, component_run, init_git, replace_record
+from .state_fixtures import bindings, component_run, init_git, replace_record, offline_workers, saved_file, staged_file
 
 from .test_opencode import completed, records, text_event
 
@@ -43,6 +44,7 @@ def files(*paths):
 @unittest.skipUnless(os.name == "posix", "orchestration requires POSIX project locks")
 class OrchestrationTests(unittest.TestCase):
     def setUp(self):
+        offline_workers(self)
         self.temporary = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.root = self.temporary / "project"
         self.root.mkdir()
@@ -66,7 +68,7 @@ class OrchestrationTests(unittest.TestCase):
             self.assertEqual(request.cwd, self.root)
             self.assertEqual(request.role, "fixture-author")
             self.assertIn("original.txt", request.prompt)
-            (request.cwd / "draft.txt").write_text("Original draft")
+            staged_file(request, "draft").write_text("Original draft")
             return ExecutionResult(ExecutionStatus.SUCCESS, 0.1, text="A summary")
 
         self.adapter.execute.side_effect = produce
@@ -254,10 +256,13 @@ class OrchestrationTests(unittest.TestCase):
         self.assertIs(self.store.inspect(first.id).stages["gate"].status, StageStatus.IN_PROGRESS)
         self.store.resolve_interrupted(first.id, "gate", attempt_id=first_id, operator="operator",
                                        prior_work_stopped=True, stop_run=True)
+        output.unlink()
 
         def trusted_check(context):
-            output.write_text(json.dumps({"passed": True, "attempt_id": context.attempt_id}), encoding="utf-8")
-            return CheckResult(True)
+            context.output_paths["report"][0].write_text(
+                json.dumps({"passed": True, "attempt_id": context.attempt_id}), encoding="utf-8",
+            )
+            return CheckResult(True, published={"report": capture_files(self.root, "report", context.output_paths["report"])})
 
         handler = Mock(side_effect=trusted_check)
         runner = SequentialOrchestrator(self.store, self.adapter, checks={"gate": handler})
@@ -266,9 +271,12 @@ class OrchestrationTests(unittest.TestCase):
         self.assertIs(result.status, AdvanceStatus.INTERRUPTED)
         store = RunStore(self.root)
         attempt = store.inspect(second.id).stages["gate"]
-        self.assertEqual(attempt.evidence["gate_pass"]["version"], 1)
+        self.assertEqual(attempt.evidence["gate_pass"]["version"], GATE_PASS_VERSION)
         self.assertEqual(attempt.evidence["gate_pass"]["attempt_id"], attempt.attempt_id)
         valid = {"artifacts": attempt.evidence["gate_pass"]["artifacts"]}
+        [path] = valid["artifacts"]["report"]["files"]
+        output = self.root / path
+        output.chmod(0o600)
         content = output.read_bytes()
         output.write_text('{"passed": false}', encoding="utf-8")
         with self.assertRaisesRegex(RunStateError, "Output evidence differs"):
@@ -289,7 +297,7 @@ class OrchestrationTests(unittest.TestCase):
         runner = SequentialOrchestrator(self.store, self.adapter, checks={"gate": handler})
         self.assertIs(runner.advance(run.id).status, AdvanceStatus.COMPLETED)
         store = RunStore(self.root)
-        self.assertEqual(store.inspect(run.id).stages["gate"].evidence["gate_pass"]["version"], 1)
+        self.assertEqual(store.inspect(run.id).stages["gate"].evidence["gate_pass"]["version"], GATE_PASS_VERSION)
         runner = SequentialOrchestrator(store, self.adapter)
         self.assertIs(runner.advance(run.id).status, AdvanceStatus.COMPLETED)
         self.assertIs(runner.advance(run.id).status, AdvanceStatus.RUN_COMPLETE)
@@ -301,12 +309,36 @@ class OrchestrationTests(unittest.TestCase):
         with self.store.execution(run.id) as execution:
             execution.start("gate")
             execution._record_gate_pass({})
-        for version in (True, "1", 1.0, None, 2):
+        for version in (True, "2", 2.0, None, 3):
             with self.subTest(version=version):
                 replace_record(self.store, run.id, "gate", "gate_pass",
                                lambda payload: {**payload, "version": version})
                 with self.assertRaisesRegex(RunStateError, "Unsupported gate pass evidence format"):
                     RunStore(self.root).inspect(run.id)
+
+    def test_legacy_gate_pass_with_matching_files_cannot_reload_or_recover(self):
+        run = self.create(stage("gate", "deterministic_gate", outputs=("a", "b")),
+                          mapping={"a": files("a"), "b": files("b")})
+        with self.store.execution(run.id) as execution:
+            attempt = execution.start("gate")
+            for name, (path,) in execution.output_paths.items():
+                path.write_text(name)
+            execution._record_gate_pass({}, {
+                name: capture_files(self.root, name, paths) for name, paths in execution.output_paths.items()
+            })
+        held = self.store.inspect(run.id)
+        self.assertEqual(held.holds, (attempt,))
+        self.assertEqual(held.producer_records, {})
+        old = held.stages["gate"].evidence["gate_pass"]
+        for name, record in old["artifacts"].items():
+            [path] = record["files"]
+            self.assertEqual((self.root / path).read_text(), name)
+        replace_record(self.store, run.id, "gate", "gate_pass", lambda payload: {**payload, "version": 1})
+        with self.assertRaisesRegex(RunStateError, "Unsupported gate pass evidence format"):
+            RunStore(self.root).inspect(run.id)
+        with self.assertRaisesRegex(RunStateError, "Unsupported gate pass evidence format"):
+            self.store.resolve_interrupted(run.id, "gate", attempt_id=attempt, operator="fixture",
+                                           prior_work_stopped=True)
 
     def test_malformed_check_results_cannot_record_a_trusted_pass(self):
         for result in (
@@ -371,7 +403,7 @@ class OrchestrationTests(unittest.TestCase):
             result = runner.advance(run.id)
 
         self.assertIs(result.status, AdvanceStatus.INTERRUPTED)
-        self.assertIn("Cannot confirm the saved attempt outcome", result.diagnostics)
+        self.assertIn("database is locked", result.diagnostics)
         recorded = self.store.inspect(run.id).stages["first"]
         self.assertEqual(recorded.attempt_id, result.attempt_id)
         self.assertIs(recorded.status, StageStatus.IN_PROGRESS)
@@ -390,7 +422,7 @@ class OrchestrationTests(unittest.TestCase):
         (self.root / "link").symlink_to(self.temporary / "outside.txt")
         for value in (None, files("missing"), files("../outside.txt"), files("link"), files(".harness/runs.sqlite3")):
             with self.subTest(binding=value):
-                if value != files("missing"):
+                if value not in (files("missing"), files("link")):
                     with self.assertRaisesRegex(RunStateError, "source"):
                         self.create(stage("first", inputs=("source",)), mapping={"source": value})
                     continue
@@ -424,20 +456,24 @@ class OrchestrationTests(unittest.TestCase):
     def test_changed_artifact_evidence_blocks_later_stage(self):
         for is_external in (True, False):
             with self.subTest(external=is_external):
-                path = self.root / "source.txt"
-                path.write_text("original")
+                path = self.root / f"source-{is_external}.txt"
+                if is_external:
+                    path.write_text("original")
                 first = stage("first", inputs=("source",)) if is_external else stage("first", outputs=("source",))
                 run = self.create(first, stage("next", inputs=("source",), dependencies=("first",)),
-                                  mapping={"source": files("source.txt")})
+                                  mapping={"source": files(path.name)})
                 self.adapter.reset_mock()
                 if not is_external:
                     def execute(request):
-                        path.write_text("Produced original")
+                        staged_file(request, "source").write_text("Produced original")
                         return self.adapter.execute.return_value
 
                     self.adapter.execute.side_effect = execute
                 runner = SequentialOrchestrator(self.store, self.adapter)
                 self.assertIs(runner.advance(run.id).status, AdvanceStatus.COMPLETED)
+                if not is_external:
+                    path = saved_file(self.store, run, "first", "source")
+                    path.chmod(0o600)
                 path.write_text("changed")
                 blocked = runner.advance(run.id)
                 self.assertIs(blocked.status, AdvanceStatus.BLOCKED)
@@ -523,8 +559,8 @@ class OrchestrationTests(unittest.TestCase):
         }))
         (self.root / "request.md").touch()
         def execute(request):
-            for name in ("proposal.md", "spec.md", "criteria.md"):
-                (request.cwd / name).write_text(name)
+            for name in ("proposal", "specifications", "acceptance-criteria"):
+                staged_file(request, name).write_text(name)
             return self.adapter.execute.return_value
 
         self.adapter.execute.side_effect = execute

@@ -6,6 +6,7 @@ from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path, PurePosixPath
 
 from .artifacts import ArtifactBinding, GitRevisions
+from .attempt_artifacts import canonical_path
 from .planning import Plan, effective_scope
 from .workflow import GENERIC_CONTRACT, REVIEW_RESPONSE, SDLC_CONTRACT, STAGE_TYPES, Stage, load_workflow, validate_output_contract
 
@@ -148,7 +149,7 @@ def _ownership(value: object, active: tuple[Stage, ...], scope: tuple[str, ...],
     return owners
 
 
-def _fixed_plan(value: object, mapping: dict, root: Path) -> PlanAuthority:
+def _fixed_plan(value: object, mapping: dict) -> PlanAuthority:
     raw = object_fields(value, {"contract", "scope", "active", "skipped", "baseline", "ownership", "policy"})
     scope = effective_scope(strings(raw["scope"]))
     if list(scope) != raw["scope"]:
@@ -219,7 +220,11 @@ def _fixed_plan(value: object, mapping: dict, root: Path) -> PlanAuthority:
         binding = ArtifactBinding.parse(name, value)
         if name in review_outputs:
             binding.require_generated_file(name)
-        binding.resolve(root, name)
+        for path in binding.paths:
+            try:
+                canonical_path(path)
+            except ValueError as exc:
+                raise ValueError(f"Artifact {name!r}: {exc}") from exc
         if contract == SDLC_CONTRACT and (binding.kind == "revision") != (name in {"source-baseline", "integrated-revision"}):
             raise ValueError(f"invalid SDLC binding kind for {name!r}")
     baseline = raw["baseline"]

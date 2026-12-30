@@ -3,8 +3,8 @@
 import hashlib
 import os
 import re
+import stat
 import subprocess
-import tempfile
 from collections.abc import Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass
@@ -38,25 +38,7 @@ class ArtifactBinding:
 
     def require_generated_file(self, artifact: str) -> None:
         if self.kind != "files" or len(self.paths) != 1 or self.reuse_original:
-            raise ArtifactError(f"Bind review output {artifact!r} to one generated file")
-
-    def resolve(self, root: Path, artifact: str) -> tuple[Path, ...]:
-        resolved = []
-        for name in self.paths:
-            relative = Path(name)
-            try:
-                if relative.is_absolute() or ".." in relative.parts:
-                    raise ValueError("expected a project-relative path without '..'")
-                path = (root / relative).resolve()
-                parts = path.relative_to(root).parts
-                if not parts or parts[0] in {".git", ".harness"}:
-                    raise ValueError("artifact path is reserved")
-                resolved.append(path)
-            except (OSError, RuntimeError, ValueError) as exc:
-                raise ArtifactError(f"Artifact {artifact!r}, path {name!r}: {exc}") from exc
-        if len(set(resolved)) != len(resolved):
-            raise ArtifactError(f"Artifact {artifact!r} has duplicate resolved paths")
-        return tuple(resolved)
+            raise ArtifactError(f"Bind artifact {artifact!r} to one generated file")
 
 
 @dataclass(frozen=True)
@@ -82,59 +64,14 @@ def capture_files(root: Path, artifact: str, paths: tuple[Path, ...]) -> Artifac
     return ArtifactEvidence("files", files=files)
 
 
-def require_distinct_files(bindings: Mapping[str, tuple[Path, ...]], *, protected: tuple[Path, ...] = ()) -> None:
-    paths: dict[Path, str | None] = {}
-    identities: dict[tuple[int, int], str | None] = {}
-    for artifact, files in ((None, protected), *bindings.items()):
-        for path in files:
-            previous = paths.setdefault(path, artifact)
-            try:
-                info = path.stat()
-            except FileNotFoundError:
-                pass
-            except OSError as exc:
-                raise ArtifactError(f"Cannot identify artifact {artifact!r}: {exc}") from exc
-            else:
-                previous = identities.setdefault((info.st_dev, info.st_ino), previous)
-            if artifact != previous:
-                raise ArtifactError(f"Artifacts {previous or 'gate inputs'!r} and {artifact!r} share a file")
-
-
-def publish_file(path: Path, content: bytes) -> None:
-    """Publish complete bytes without replacing an existing file."""
-    def verify_existing() -> None:
-        if path.is_symlink() or not path.is_file():
-            raise ArtifactError(f"Publication path {path} is not a regular file")
-        with path.open("rb") as existing:
-            if existing.read(len(content) + 1) != content:
-                raise ArtifactError(f"Publication path {path} already contains different content")
-
-    try:
-        if os.path.lexists(path):
-            verify_existing()
-            return
-        path.parent.mkdir(parents=True, exist_ok=True)
-        stream = tempfile.NamedTemporaryFile(dir=path.parent, prefix=".harness-", delete=False)
-        temporary = Path(stream.name)
-        try:
-            with stream:
-                stream.write(content)
-                stream.flush()
-                os.fsync(stream.fileno())
-            try:
-                os.link(temporary, path)
-            except FileExistsError:
-                verify_existing()
-        finally:
-            temporary.unlink()
-    except OSError as exc:
-        raise ArtifactError(f"Cannot publish artifact {path}: {exc}") from exc
-
-
 def publish_new_file(root: Path, relative: Path, content: bytes) -> None:
     """Publish complete bytes to a fresh path without following directory links."""
     if relative.anchor or not relative.parts or ".." in relative.parts:
         raise ArtifactError("Publication requires a project-relative file path")
+    if relative.parts[:2] == (".harness", "artifacts"):
+        require_untracked_artifact_storage(root)
+    else:
+        require_artifact_destination(root, relative)
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     try:
         with ExitStack() as directories:
@@ -145,15 +82,19 @@ def publish_new_file(root: Path, relative: Path, content: bytes) -> None:
                     child = os.open(part, flags, dir_fd=directory)
                 except FileNotFoundError:
                     try:
-                        os.mkdir(part, dir_fd=directory)
+                        os.mkdir(part, mode=0o700, dir_fd=directory)
+                        os.fsync(directory)
                     except FileExistsError:
                         pass
                     child = os.open(part, flags, dir_fd=directory)
                 directories.callback(os.close, child)
+                info = os.fstat(child)
+                if info.st_uid != os.geteuid() or info.st_mode & 0o022:
+                    raise ArtifactError(f"Publication path {relative} has an unowned parent")
                 directory = child
 
             temporary = f".harness-{uuid4().hex}"
-            fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory)
+            fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o400, dir_fd=directory)
             try:
                 with os.fdopen(fd, "wb") as stream:
                     stream.write(content)
@@ -162,6 +103,7 @@ def publish_new_file(root: Path, relative: Path, content: bytes) -> None:
                 os.link(temporary, relative.name, src_dir_fd=directory, dst_dir_fd=directory, follow_symlinks=False)
             finally:
                 os.unlink(temporary, dir_fd=directory)
+            os.fsync(directory)
     except OSError as exc:
         raise ArtifactError(f"Cannot publish artifact {relative}: {exc}") from exc
 
@@ -178,6 +120,7 @@ class GitRevisions:
     def _git_bytes(self, *arguments: str) -> bytes:
         env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
         env["GIT_OPTIONAL_LOCKS"] = "0"
+        env["GIT_NO_LAZY_FETCH"] = "1"
         try:
             result = subprocess.run(
                 ["git", "--no-replace-objects", "-c", "core.fsmonitor=false", *arguments], cwd=self.root, env=env,
@@ -207,6 +150,89 @@ class GitRevisions:
         if self._git("rev-parse", "--verify", f"{revision}^{{commit}}") != revision:
             raise ArtifactError("The recorded revision does not identify a commit")
         return revision
+
+    def _retention_ref(self, run_id: str, revision: str) -> str:
+        if not re.fullmatch(r"[0-9a-f]{32}", run_id):
+            raise ArtifactError("Invalid Git retention owner")
+        self.verify(revision)
+        metadata = self.root / ".git"
+        try:
+            info = metadata.lstat()
+            objects = (metadata / "objects").lstat()
+        except OSError as exc:
+            raise ArtifactError(f"Cannot inspect Git retention storage: {exc}") from exc
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
+            raise ArtifactError("Git retention requires runner-owned local metadata")
+        if Path(self._git("rev-parse", "--absolute-git-dir")) != metadata:
+            raise ArtifactError("Git retention requires the canonical Git directory")
+        if Path(self._git("rev-parse", "--path-format=absolute", "--git-common-dir")) != metadata:
+            raise ArtifactError("Git retention requires local Git objects")
+        if not stat.S_ISDIR(objects.st_mode) or objects.st_uid != os.geteuid() or objects.st_mode & 0o022:
+            raise ArtifactError("Git retention requires an owned local object store")
+        if os.path.lexists(metadata / "objects/info/alternates"):
+            raise ArtifactError("Git retention cannot depend on alternate object stores")
+        ref = f"refs/harness/{run_id}/{revision}"
+        path = metadata
+        for part in ref.split("/"):
+            path /= part
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                break
+            except OSError as exc:
+                raise ArtifactError(f"Cannot inspect Git retention reference {ref!r}: {exc}") from exc
+            valid = stat.S_ISREG(info.st_mode) and info.st_nlink == 1 if part == revision else stat.S_ISDIR(info.st_mode)
+            if not valid or info.st_uid != os.geteuid() or info.st_mode & 0o022:
+                raise ArtifactError(f"Git retention reference {ref!r} is aliased or unowned")
+        return ref
+
+    def retain(self, run_id: str, revision: str) -> None:
+        ref = self._retention_ref(run_id, revision)
+        try:
+            self._git("show-ref", "--verify", "--hash", ref)
+        except ArtifactError:
+            self._git("-c", "core.hooksPath=/dev/null", "update-ref", "--no-deref", ref, revision, "0" * len(revision))
+        self.verify_retained(run_id, revision)
+
+    def verify_retained(self, run_id: str, revision: str) -> None:
+        ref = self._retention_ref(run_id, revision)
+        if self._git("for-each-ref", "--format=%(refname) %(objectname) %(symref)", ref) != f"{ref} {revision} ":
+            raise ArtifactError(f"Missing or conflicting retained Git object {revision}")
+
+    def _verified_object(self, object_id: str, kind: str) -> bytes:
+        content = self._git_bytes("cat-file", kind, object_id)
+        header = f"{kind} {len(content)}\0".encode("ascii")
+        digest = hashlib.new("sha1" if len(object_id) == 40 else "sha256")
+        digest.update(header)
+        digest.update(content)
+        if digest.hexdigest() != object_id:
+            raise ArtifactError(f"Retained Git {kind} differs from object ID {object_id}")
+        return content
+
+    def retained_file(self, run_id: str, revision: str, path: str) -> bytes:
+        from .attempt_artifacts import canonical_path
+
+        parts = canonical_path(path).parts
+        self.verify_retained(run_id, revision)
+        commit = self._verified_object(revision, "commit")
+        tree = commit.split(b"\n", 1)[0].removeprefix(b"tree ").decode("ascii")
+        for index, name in enumerate(parts):
+            self._verified_object(tree, "tree")
+            entry = self._git_bytes("ls-tree", "-z", tree, "--", f":(literal){name}")
+            if not entry:
+                raise ArtifactError(f"Retained source path {path!r} is missing")
+            metadata, _, filename = entry.partition(b"\t")
+            match = re.fullmatch(rb"(\d+) (blob|tree|commit) ([0-9a-f]+)", metadata)
+            if match is None or filename != os.fsencode(name) + b"\0":
+                raise ArtifactError(f"Retained source path {path!r} has invalid tree evidence")
+            mode, kind, object_id = (item.decode("ascii") for item in match.groups())
+            if index == len(parts) - 1:
+                if kind == "blob" and mode in {"100644", "100755"}:
+                    return self._verified_object(object_id, "blob")
+            elif kind == "tree" and mode == "040000":
+                tree = object_id
+                continue
+            raise ArtifactError(f"Retained source path {path!r} is not a regular file")
 
     def require_ignored(self, relative: Path) -> None:
         try:
@@ -242,3 +268,34 @@ class GitRevisions:
                 raise ArtifactError(f"Candidate lacks committed file {path!r} for {artifact!r}") from exc
             if hashlib.sha256(content).hexdigest() != digest:
                 raise ArtifactError(f"Candidate file {path!r} differs from recorded {artifact!r} evidence")
+
+
+def require_artifact_destination(root: Path, relative: Path, *, ignored: bool = False) -> None:
+    """Check a destination against the nearest enclosing Git worktree, if any."""
+    for checkout in (root, *root.parents):
+        try:
+            (checkout / ".git").lstat()
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise ArtifactError(f"Cannot inspect Git metadata at {checkout}: {exc}") from exc
+        break
+    else:
+        return
+
+    git = GitRevisions(checkout)
+    git._check_root()
+    target = root.relative_to(checkout) / relative
+    if ignored:
+        git.require_ignored(target)
+    ancestors = target.parents[:-1]
+    pathspecs = [f":(literal){path.as_posix()}" for path in (target, *ancestors)]
+    tracked = git._git_bytes("ls-files", "-z", "--", *pathspecs).split(b"\0")
+    leaf = os.fsencode(target.as_posix())
+    parents = {os.fsencode(path.as_posix()) for path in ancestors}
+    if any(path in parents or path == leaf or path.startswith(leaf + b"/") for path in tracked):
+        raise ArtifactError(f"Generated artifact {relative} overlaps a tracked path")
+
+
+def require_untracked_artifact_storage(root: Path) -> None:
+    require_artifact_destination(root, Path(".harness/artifacts"))

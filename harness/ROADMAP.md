@@ -59,65 +59,89 @@ Implemented and independently reviewed. [Astra Stage 9](../openspec/changes/arch
 
 - [x] [Fail-closed workflow classification](../openspec/changes/archive/2026-12-23-fix-foundational-workflow-contracts/tasks.md#5-fail-closed-workflow-classification-m4). The [Stage 4 review](../openspec/changes/archive/2026-12-23-fix-foundational-workflow-contracts/review-astra-stage4.md) reproduced both reviewer identity bypasses at `1af3764`. New runs reject missing or inconsistent Code Review stages and conflicting workflow declarations before persistence. Independent probes rejected both bypasses, the original M4 variants, and generic relabeling. A run created with `412c5b6` completed revision-only Integration and direct-file review without rewriting its persisted plan. All 155 offline tests, all 32 planning combinations, strict OpenSpec validation, and the scoped Git diff checks passed.
 
-#### Follow-up work
+#### Historical supervised Todo E2E
 
-- [ ] Run an end-to-end supervised OpenCode workflow with a real LLM provider (milestone 8).
-  - [x] E2E preflight and implementation readiness.
-  - [x] Isolated test repository and environment preparation.
-  - [ ] Live supervised SDLC execution.
-  - [x] Cross-process resume verification of persisted state and Backend readiness.
-  - [ ] Final product and execution integrity verification.
-  - [ ] E2E report and identified limitations.
+**Blocked** at the product Quality Gate. Retain the run and its artifacts as
+historical evidence. The fresh supervised E2E is a separate delivery milestone.
 
-  Stage 1 and Stage 2 reached **READY WITH LIMITATIONS**. The original run
-  `0ea8e7be64d84bb086e7f9c9bccc461c` recorded Requirements attempt
-  `51229d47cade4b7fa591cd70c58fcb3c` as failed. In the live
-  environment, `OPENCODE_DISABLE_DEFAULT_PLUGINS=true` prevented OpenAI
-  registration and caused model lookup to fail. The live resume script now
-  unsets the flag, including when inherited. A direct OpenCode diagnostic
-  returned `OK` on `openai/gpt-6.2-sol` with variant `medium`.
+The Todo E2E preflight and readiness checks reached **READY WITH LIMITATIONS**. The original run
+`0ea8e7be64d84bb086e7f9c9bccc461c` recorded Requirements attempt
+`51229d47cade4b7fa591cd70c58fcb3c` as failed. In the live
+environment, `OPENCODE_DISABLE_DEFAULT_PLUGINS=true` prevented OpenAI
+registration and caused model lookup to fail. The live resume script now
+unsets the flag, including when inherited. A direct OpenCode diagnostic
+returned `OK` on `openai/gpt-6.2-sol` with variant `medium`.
 
-  Replacement run `3a9d015ba762468c86561f2320d6f844` started with
-  12 pending stages and five skipped stages. Requirements attempt
-  `7762cb5a212e4c57a137615206692678` succeeded on
-  `openai/gpt-6.2-sol` with variant `medium`. The three published
-  Requirements artifacts matched their saved paths and hashes.
+Replacement run `3a9d015ba762468c86561f2320d6f844` started with
+12 pending stages and five skipped stages. Requirements attempt
+`7762cb5a212e4c57a137615206692678` succeeded on
+`openai/gpt-6.2-sol` with variant `medium`. The three published
+Requirements artifacts matched their saved paths and hashes.
 
-  The independent resume check verified persisted state and Backend readiness.
-  A later Backend advance verified cross-process execution continuation.
-  Live OpenAI execution with OAuth configured and live DeepSeek execution
-  were verified. Backend Implementation and Testing succeeded. Integration
-  published the authoritative diff, which matched the independent Git diff.
-  The live controlled publisher validated the OpenAI reviewer response and
-  published both original review artifacts.
+The independent resume check verified persisted state and Backend readiness.
+A later Backend advance verified cross-process execution continuation.
+Live OpenAI execution with OAuth configured and live DeepSeek execution
+were verified. Backend Implementation and Testing succeeded. Integration
+published the authoritative diff, which matched the independent Git diff.
+The live controlled publisher validated the OpenAI reviewer response and
+published both original review artifacts.
 
-  Product Code Review failed with two blocking P2 findings covering SQLite
-  schema compatibility and handling of deeply nested JSON. The deterministic
-  Quality Gate ran and recorded a failed attempt with CLI exit code 1 because
-  the review result was false. It published no positive evidence. Release and
-  Release Approval remain pending. The E2E is blocked by the product result.
+Product Code Review failed with two blocking P2 findings covering SQLite
+schema compatibility and handling of deeply nested JSON. The deterministic
+Quality Gate ran and recorded a failed attempt with CLI exit code 1 because
+the review result was false. It published no positive evidence. Release and
+Release Approval remain pending. The E2E is blocked by the product result.
 
-  The recorded run remains historical test evidence. After the supervised
-  lifecycle and worker boundary are verified, run a fresh real-provider E2E
-  from Requirements with new approvals and artifacts.
+F-E2E-01 (approval feedback propagation) and F-E2E-02 (planner handoff
+ownership) remain deferred. Canonical OpenSpec lifecycle integration
+remains unverified. Revision 4 addresses F-E2E-03 through trusted bindings
+and the original artifact index. Integration owns the authoritative diff.
 
-  F-E2E-01 (approval feedback propagation) and F-E2E-02 (planner handoff
-  ownership) remain deferred. Canonical OpenSpec lifecycle integration
-  remains unverified.
+#### Supervised retries and feedback loops
 
-- [ ] [Supervised retries and feedback loops](../openspec/changes/add-supervised-retries-and-feedback-loops/proposal.md). Human architecture approval granted for Revision 4. Stage 1 passed independent acceptance with 2 of 18 tasks complete.
-  - [x] [Independent Stage 1 acceptance](../openspec/changes/add-supervised-retries-and-feedback-loops/review-stage-1-followup.md). The review accepted tasks 1.1 and 1.2, closed F1-F3, and confirmed the WAL checkpoint PASS.
-    Focused follow-up passed 10 of 10 tests. The review accepted the full offline suite result of 171 of 171 tests and strict OpenSpec validation of 5 of 5 items.
-  - [ ] Qualify restricted workers and seal attempt-specific production evidence.
-    Worker isolation qualification is mandatory before live dispatch.
-  - [ ] Add effect holds, bounded technical retry and explicit recovery.
-  - [ ] Validate complete QA and review results and expose read-only remediation eligibility.
-  - [ ] Authorize remediation atomically, check the full owned delta, and require fresh candidate evidence through Release Approval.
-  - [ ] Add operator CLI inspection, authorization and resolution.
-  - [ ] Verify the current lifecycle with deterministic offline fixtures.
+**In progress.** Human architecture approval covers
+[Revision 4](../openspec/changes/add-supervised-retries-and-feedback-loops/design.md). See the [proposal](../openspec/changes/add-supervised-retries-and-feedback-loops/proposal.md),
+[architecture approval](../openspec/changes/add-supervised-retries-and-feedback-loops/architecture-review-response.md),
+[orchestration delta](../openspec/changes/add-supervised-retries-and-feedback-loops/specs/workflow-orchestration/spec.md),
+[planning delta](../openspec/changes/add-supervised-retries-and-feedback-loops/specs/workflow-planning/spec.md), and
+[task tracker](../openspec/changes/add-supervised-retries-and-feedback-loops/tasks.md).
 
-  The design addresses F-E2E-03 through trusted bindings and the original
-  artifact index. Integration retains ownership of the authoritative diff.
+**5 of 18 tasks accepted.** Stage 2 tasks 2.1 (offline qualification), 2.2
+and 2.3 passed independent acceptance. Stage 3 has not started.
+Counts below reflect independently accepted tasks.
+
+- **Planned** means work has yet to start. **In progress** means work has started.
+- **Implemented** means the implementation has been delivered.
+  **Awaiting independent review** means the delivered work is pending independent verification.
+- **Accepted** means the required independent acceptance is recorded.
+  **Blocked** means an unmet prerequisite prevents advancement.
+
+| Stage | Purpose | Accepted | Current status | Blocker or dependency |
+|---|---|---:|---|---|
+| [1. Plan admission and current state](../openspec/changes/add-supervised-retries-and-feedback-loops/tasks.md#1-plan-admission-and-current-state) | Validate plans and derive authority from the canonical SQLite state and ordered history. | 2/2 | Accepted | Independent follow-up accepted 1.1 and 1.2 and confirmed the WAL checkpoint. [Stage 1 follow-up](../openspec/changes/add-supervised-retries-and-feedback-loops/review-stage-1-followup.md) |
+| [2. Worker boundary and trusted production](../openspec/changes/add-supervised-retries-and-feedback-loops/tasks.md#2-worker-boundary-and-trusted-production) | Isolate workers, preserve verified originals and activate only complete attributable outputs. | 3/3 | Accepted offline. N1, F6 and R3 resolved. | Production admission requires real-provider qualification and approvals. [Independent Block D follow-up](../openspec/changes/add-supervised-retries-and-feedback-loops/review-stage-2-block-d-followup.md) · [Session handoff](../openspec/changes/add-supervised-retries-and-feedback-loops/handoff.md) |
+| [3. Technical retry and effect clearance](../openspec/changes/add-supervised-retries-and-feedback-loops/tasks.md#3-technical-retry-and-effect-clearance) | Verify effect observations, authorize bounded safe retries and resolve holds without replay. | 0/3 | Planned (eligible offline). | Requires Stages 1 and 2, now accepted offline. Next operation: Task 3.1. |
+| [4. Verified feedback and read-only eligibility](../openspec/changes/add-supervised-retries-and-feedback-loops/tasks.md#4-verified-feedback-and-read-only-eligibility) | Derive typed gate verdicts from complete reports and expose verified feedback and route eligibility. | 0/2 | Planned | Requires Stages 1 and 2, now accepted offline. Task 3.1 is the next planned operation. |
+| [5. Atomic remediation and candidate verification](../openspec/changes/add-supervised-retries-and-feedback-loops/tasks.md#5-atomic-remediation-and-candidate-verification) | Authorize remediation atomically, enforce source ownership and require fresh candidate evidence through Release Approval. | 0/3 | Blocked | Requires Stages 3 and 4. Mutation stays gated until the candidate and ownership checks are in place. |
+| [6. Operator CLI and guide](../openspec/changes/add-supervised-retries-and-feedback-loops/tasks.md#6-operator-cli-and-guide) | Expose validated inspection, authorization and resolution through ordinary operator interfaces. | 0/2 | Blocked | Requires Stages 1–5. |
+| [7. Offline integration and independent verification](../openspec/changes/add-supervised-retries-and-feedback-loops/tasks.md#7-offline-integration-and-independent-verification) | Exercise the complete supervised lifecycle with disposable fixtures and submit the evidence for independent review. | 0/3 | Blocked | Requires Stages 1–6 and independent verification of the resulting lifecycle before live E2E. |
+
+Stage 2 offline evidence includes [WSL2 Bubblewrap probes](../openspec/changes/add-supervised-retries-and-feedback-loops/worker-isolation-runtime-qualification.md),
+the [restricted launcher](../openspec/changes/add-supervised-retries-and-feedback-loops/worker-isolation-launcher-implementation.md),
+[trusted import](../openspec/changes/add-supervised-retries-and-feedback-loops/worker-isolation-trusted-import.md), and a
+[native OpenCode fake-provider E2E](../openspec/changes/add-supervised-retries-and-feedback-loops/worker-isolation-fake-provider-e2e.md).
+[Block C](../openspec/changes/add-supervised-retries-and-feedback-loops/review-stage-2-fixes-c.md)
+reports 227 offline tests passing with zero skips. The
+[earlier independent review](../openspec/changes/add-supervised-retries-and-feedback-loops/review-stage-2-final.md)
+resolved R1 and R2 and partially resolved F6 and R3.
+[Block D](../openspec/changes/add-supervised-retries-and-feedback-loops/review-stage-2-fixes-d.md)
+checks the enclosing Git index for nested-project destinations and rechecks
+current evidence after publication. The final offline suite passed
+229 tests with zero skips. The
+[independent Block D follow-up](../openspec/changes/add-supervised-retries-and-feedback-loops/review-stage-2-block-d-followup.md)
+closed N1, F6 and R3 and independently passed 20 targeted tests, 10
+additional disposable probes, 229 full offline tests with zero skips,
+and all five strict OpenSpec items. Stage 2 offline acceptance is PASS.
 
 ## Delivery milestones
 
@@ -127,6 +151,8 @@ govern the in-progress supervised change. The milestones below describe future
 planning and acceptance.
 
 ### 1. Complete the supervised lifecycle
+
+**In progress.**
 
 Finish the approved lifecycle in tested increments. The operator continues
 to advance at most one stage per command and authorizes eligible retries and
@@ -140,7 +166,21 @@ source ownership, fresh candidate checks, and Release Approval. Preserve
 original artifacts, decisions and task evidence. Record live qualification
 and required human approvals before provider dispatch.
 
-### 2. Real-provider end-to-end verification
+#### Real-provider qualification and admission
+
+**Blocked.** Task 2.1 is accepted for offline qualification. Production worker
+admission and live dispatch require an approved, enforced live profile,
+provider-scoped egress and credentials, equivalent preflight and execution
+controls, and an attributable provider effect verifier. OpenAI OAuth
+(including refresh and revocation) and DeepSeek API credential scope and
+endpoint compatibility remain unverified. Record human approval for the
+worker, credentials, network and budget before any provider dispatch.
+[Qualification prerequisites](../openspec/changes/add-supervised-retries-and-feedback-loops/worker-isolation-fake-provider-e2e.md#unverified-guarantees-and-remaining-gates)
+
+### 2. Fresh real-provider supervised E2E
+
+**Blocked.** Requires accepted milestone 1 and real-provider qualification
+and admission.
 
 After milestone 1 and live authorization for the worker, credentials,
 network access and budget, start a fresh supervised OpenCode run from
@@ -155,6 +195,8 @@ effects. Exercise deliberate failures offline when they cannot safely be
 induced live.
 
 ### 3. Priority 1 · Autonomous SDLC Loop
+
+**Planned.**
 
 Begin implementation after milestone 1. Require milestone 2 and offline
 acceptance of the autonomous controls before an authorized unattended
@@ -184,6 +226,8 @@ provider pilot.
   Recover using verified durable evidence and preserve the audit trail.
 
 ### 4. Priority 2 · Management Agent Runtime and CTO MVP
+
+**Planned.**
 
 Depend on milestone 3 for starting and following autonomous runs through
 stable operator interfaces. Read-only design can use stable supervised
@@ -259,7 +303,7 @@ requirements in the second and later workflows.
 
 ### Deferred work
 
-- [Herdr execution adapter](../openspec/changes/add-herdr-execution-adapter/proposal.md).
+- [Herdr execution adapter](../openspec/changes/add-herdr-execution-adapter/proposal.md) is **Planned** with [0 of 9 tasks accepted](../openspec/changes/add-herdr-execution-adapter/tasks.md).
   Verify the supervised single-prompt contract and document the earlier
   smoke test as a separate milestone. The OpenCode loop can ship independently.
   Unattended Herdr requires equivalent isolation, scoped credentials, effect
@@ -280,22 +324,21 @@ requirements in the second and later workflows.
 See the separate [Learning Platform product roadmap](../docs/learning-platform-roadmap.md)
 for the milestones carried forward to the future product repository.
 
-## Recommended next implementation step
+## Current review checkpoint
 
-Resume task 2.1 of the approved supervised change. Qualify the restricted
-worker on disposable WSL data with fake credentials. Record filesystem,
-process and network containment evidence and OpenCode preflight prerequisites,
-then obtain independent Stage 2 acceptance. The task tracker records that
-Bubblewrap and a container runtime were absent from the checked environment.
-Keep live dispatch blocked until qualification and required approvals are
-recorded. Continue with effect holds, retries and feedback in the approved
-dependency order after Stage 2 acceptance.
+The independent Block D follow-up accepted Stage 2 offline. The next
+operation is [Task 3.1](../openspec/changes/add-supervised-retries-and-feedback-loops/tasks.md#3-technical-retry-and-effect-clearance),
+versioned phase intents and effect observations. Stage 3 has not started.
+The separate real-provider qualification and authorization gates remain open;
+production admission and live dispatch stay closed.
+See the [session handoff](../openspec/changes/add-supervised-retries-and-feedback-loops/handoff.md).
 
 ## Maintaining this roadmap
 
 Implement milestones in tested increments and record significant architecture
-decisions in OpenSpec before implementation. Update this roadmap as evidence
-is verified. During supervised runs, record task-level progress in run state
+decisions in OpenSpec before implementation. Follow the
+[Documentation Synchronization rule](../AGENTS.md#documentation-synchronization)
+when recording implementation, review, acceptance or blocker changes. During supervised runs, record task-level progress in run state
 and mapped verification reports. The operator reconciles the editable OpenSpec
 task tracker after closure and preserves all bound evidence. After completing
 a milestone, suggest a Conventional Commit message for the maintainer.

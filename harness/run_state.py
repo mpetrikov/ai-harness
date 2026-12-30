@@ -5,17 +5,20 @@ import sqlite3
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
+from hashlib import sha256
 from pathlib import Path
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
-from .artifacts import ArtifactError, ArtifactEvidence, GitRevisions, publish_file
+from . import attempt_artifacts
+from .artifacts import ArtifactError, ArtifactEvidence, GitRevisions, publish_new_file, require_untracked_artifact_storage
+from .execution import ExecutionRequest, ExecutionStatus, execution_evidence
 from .lifecycle import (
-    GATE_PASS_VERSION, RecordKind, RunSnapshot, StageStatus,
+    RecordKind, RunSnapshot, StageStatus,
     _dumps, _gate_pass, _input_links, _loads, _nonblank, _object, _replay, _strings,
-    _validate_artifact_records, _validate_outcome,
+    _validate_artifact_records, _validate_outcome, agent_acquisition, publication_manifest,
 )
 from .plan_authority import PlannedStage, _fixed_plan, encode_plan
 from .planning import Plan
@@ -25,8 +28,9 @@ from .workflow import REVIEW_RESPONSE
 
 if TYPE_CHECKING:
     from .approval_evidence import ApprovalReview
+    from .restricted_worker import RestrictedWorker
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 _LOCKED_CONNECTIONS: ContextVar[tuple[tuple[Path, sqlite3.Connection], ...]] = ContextVar(
     "harness_locked_connections", default=(),
 )
@@ -86,18 +90,14 @@ def _verify_completion(
     from .stage_evidence import completion_evidence, verify_production
 
     expected = _validate_artifact_records(claimed, stage.outputs) if claimed is not None else None
-    if stage.output_contract == REVIEW_RESPONSE:
-        from .reviewer import review_destinations
-
-        publication = started.get("review_publication")
-        if publication is None or (expected is not None and expected != publication):
-            raise ArtifactError("Completion requires both outputs from the recorded Harness review publication")
-        review_destinations(run, stage, fresh=False)
-        expected = publication
-    actual = completion_evidence(run, stage, started["inputs"], revisions, check_checkout=check_checkout)
+    actual = completion_evidence(run, stage, started, revisions, check_checkout=check_checkout)
     if expected is not None and actual != expected:
         raise ArtifactError("Output evidence differs from the declared files or revisions")
     verify_production(run, stage, attempt_id, started, actual)
+    if stage.kind == "agent":
+        from .stage_evidence import verify_sealed_publication
+
+        verify_sealed_publication(run, stage, attempt_id, started, check_checkout=check_checkout)
     return actual
 
 
@@ -123,7 +123,7 @@ def _approval_staleness(
     db: sqlite3.Connection | None, run: RunSnapshot, stage: PlannedStage,
     review: "ApprovalReview | None" = None, error: ArtifactError | None = None,
 ) -> str | None:
-    from .stage_evidence import capture_outputs
+    from .stage_evidence import verify_original_index
 
     record = run.stages[stage.id]
     if record.status is not StageStatus.SUCCEEDED:
@@ -134,13 +134,14 @@ def _approval_staleness(
     try:
         if error is not None:
             raise error
+        require_untracked_artifact_storage(run.project_root)
         assert review is not None
         if saved["approval"]["review_id"] != review.review_id or saved["inputs"] != {
             name: asdict(item) for name, item in review.inputs.items()
         }:
             raise ArtifactError("reviewed evidence has changed")
-        if saved["artifacts"] != capture_outputs(run, stage, {}, GitRevisions(run.project_root)):
-            raise ArtifactError("the decision artifact has changed")
+        verify_original_index(run, saved["originals"])
+        verify_original_index(run, saved["artifacts"])
     except ArtifactError as exc:
         reason = str(exc)
         if db is not None:
@@ -233,6 +234,9 @@ def _verify_gates(db: sqlite3.Connection | None, run: RunSnapshot, stage: Planne
                 run.stages[gate.id] = replace(record, evidence=invalidated)
             failures[gate.id] = ArtifactError(f"Gate {gate.id!r} is stale: {exc}")
     if failures:
+        for prerequisite in prerequisites:
+            if prerequisite.kind == "deterministic_gate" and prerequisite.id in failures:
+                raise failures[prerequisite.id]
         raise next(iter(failures.values()))
     for revision in sorted(revisions):
         verify_checkout(git, "integrated-revision", revision)
@@ -265,7 +269,7 @@ def _snapshot(db: sqlite3.Connection, root: Path, row: sqlite3.Row) -> RunSnapsh
         raise ValueError("invalid run identity")
     mapping = _object(_loads(row["artifact_mapping"]))
     refs = _strings(_loads(row["change_refs"]))
-    authority = _fixed_plan(_loads(row["plan"]), mapping, root)
+    authority = _fixed_plan(_loads(row["plan"]), mapping)
     return _replay(row["id"], root, authority, mapping, refs, db.execute(
         "SELECT * FROM history WHERE run_id = ? ORDER BY sequence", (row["id"],),
     ))
@@ -356,6 +360,8 @@ class RunStore:
             raise RunStateError(f"Cannot use state database {path} (expected schema {SCHEMA_VERSION}): {exc}") from exc
 
     def _validate_database(self, db: sqlite3.Connection) -> tuple:
+        from .stage_evidence import verify_sealed_publication
+
         _validate_version(db)
         if db.execute("PRAGMA journal_mode").fetchone()[0] != "wal":
             raise ValueError("the current state schema requires WAL mode")
@@ -371,8 +377,27 @@ class RunStore:
         snapshots = [_snapshot(db, self.project_root, row) for row in rows]
         if any(run.next_stage() is None and not run.complete for run in snapshots):
             raise ValueError("missing terminal completion record")
+        for seal, outcome in db.execute(
+            """SELECT seal.payload, outcome.payload FROM history AS seal
+               JOIN history AS outcome USING (run_id, attempt_id)
+               WHERE seal.kind = ? AND outcome.kind = ?""",
+            (RecordKind.PUBLICATION, RecordKind.OUTCOME),
+        ):
+            if _loads(outcome)["status"] != StageStatus.SUCCEEDED:
+                continue
+            checkpoint = _loads(seal)
+            if not attempt_artifacts.verified_worker_effects(
+                checkpoint["owner"], checkpoint["run_id"], checkpoint["stage_id"], checkpoint["attempt_id"],
+                checkpoint["execution"],
+            ):
+                raise ValueError("Agent success requires a publication from a verified worker")
         for baseline in {run.baseline for run in snapshots if run.baseline is not None}:
             GitRevisions(self.project_root).verify(baseline)
+        for run in snapshots:
+            for stage in run.plan:
+                record = run.stages[stage.id]
+                if stage.kind == "agent" and record.status is StageStatus.SUCCEEDED:
+                    verify_sealed_publication(run, stage, record.attempt_id, record.evidence, check_checkout=False)
         in_progress = sum(record.status is StageStatus.IN_PROGRESS
                           for run in snapshots for record in run.stages.values())
         if in_progress > 1:
@@ -395,11 +420,13 @@ class RunStore:
             refs = list(change_refs)
             _strings(refs)
             encoded_plan = _dumps(encode_plan(plan, self.project_root, dict(ownership or {}), baseline))
-            _fixed_plan(_loads(encoded_plan), _object(_loads(mapping)), self.project_root)
+            authority = _fixed_plan(_loads(encoded_plan), _object(_loads(mapping)))
         except (OSError, ValueError, TypeError, AttributeError, KeyError, RecursionError) as exc:
             raise RunStateError(f"Invalid supervised plan: {exc}") from exc
         run_id = uuid4().hex
         with self._database(create=True) as db:
+            if authority.baseline is not None:
+                GitRevisions(self.project_root).retain(run_id, authority.baseline)
             with db:
                 db.execute("INSERT INTO runs VALUES (?, ?, ?, ?)", (run_id, encoded_plan, mapping, _dumps(refs)))
             return self._run(db, run_id)
@@ -411,6 +438,54 @@ class RunStore:
                 return self._run(db, run_id)
         with self._database() as db:
             return self._run(db, run_id)
+
+    def read_attempt_original(
+        self, run_id: str, attempt_id: str, *, purpose: str, artifact: str, path: str,
+    ) -> "AttemptOriginal":
+        """Read an original by recorded artifact identity, without activating a binding."""
+        with self._database() as db:
+            run, stage_id, start = self._attempt_original(db, run_id, attempt_id)
+            mapping = run.artifact_mapping.get(artifact)
+            if purpose == "input":
+                item = start["originals"].get(artifact)
+                producer = start["links"].get(artifact)
+            elif purpose == "output":
+                row = db.execute(
+                    "SELECT sequence, payload FROM history WHERE run_id = ? AND attempt_id = ? AND kind = ?",
+                    (run_id, attempt_id, RecordKind.OUTCOME),
+                ).fetchone()
+                output = _loads(row["payload"]) if row is not None else {}
+                item = output["evidence"]["artifacts"].get(artifact) if output.get("status") == "succeeded" else None
+                producer = row["sequence"] if item is not None else None
+            else:
+                raise ArtifactError("Expected input or output original purpose")
+            if item is None or item["kind"] != "files" or mapping is None or path not in mapping.get("paths", []):
+                raise ArtifactError(f"No recorded {purpose} original for {artifact!r} at {path!r}")
+            if purpose == "input" and producer is None:
+                retained = attempt_artifacts.input_path(run.id, path, start["inputs"][artifact]["files"][path]).as_posix()
+            else:
+                [retained] = [raw for raw in item["files"] if attempt_artifacts.logical_output_path(raw) == path]
+            digest = item["files"][retained]
+            content = attempt_artifacts.verify_file(self.project_root, retained, digest)
+            return AttemptOriginal(run_id, stage_id, attempt_id, purpose, artifact, producer, retained, digest, content)
+
+    def read_attempt_source(self, run_id: str, attempt_id: str, path: str) -> bytes:
+        """Read a regular source or test file from the attempt's pinned checkout."""
+        with self._database() as db:
+            _, _, start = self._attempt_original(db, run_id, attempt_id)
+            if start["checkout"] is None:
+                raise ArtifactError("Attempt has no retained source checkout")
+            return GitRevisions(self.project_root).retained_file(run_id, start["checkout"], path)
+
+    def _attempt_original(self, db: sqlite3.Connection, run_id: str, attempt_id: str) -> tuple:
+        run = self._run(db, run_id)
+        row = db.execute(
+            "SELECT stage_id, payload FROM history WHERE run_id = ? AND attempt_id = ? AND kind = ?",
+            (run_id, attempt_id, RecordKind.START),
+        ).fetchone()
+        if row is None:
+            raise ArtifactError(f"No recorded attempt {attempt_id!r} in run {run_id!r}")
+        return run, row["stage_id"], _loads(row["payload"])
 
     @contextmanager
     def execution(self, run_id: str) -> Iterator["RunExecution"]:
@@ -457,17 +532,21 @@ class RunStore:
             if not stop_run:
                 try:
                     _verify_gates(db, run, stage)
-                    if stage.kind == "agent":
+                    agent = stage.kind == "agent"
+                    checkpoint = record.evidence.get("artifact_publication" if agent else "gate_pass")
+                    if agent and (checkpoint is None or stage.modifies_source or stage.id == "release"
+                                  or not attempt_artifacts.verified_worker_effects(
+                                      checkpoint["owner"], run.id, stage.id, attempt_id, checkpoint["execution"],
+                                  )):
                         raise ValueError("Agent recovery requires verified completion and effect evidence")
-                    if not isinstance(evidence, Mapping) or set(evidence) != {"artifacts"}:
-                        raise ValueError("Verified completion requires declared artifact evidence")
-                    claimed = _validate_artifact_records(evidence["artifacts"], stage.outputs)
-                    trusted = _gate_pass(record.evidence.get("gate_pass"), stage, attempt_id)
-                    if trusted != claimed:
+                    trusted = _gate_pass(checkpoint, stage, attempt_id)
+                    if evidence is not None and evidence != {"artifacts": trusted}:
                         raise ValueError("Recovery evidence differs from the recorded trusted gate pass")
                     result = {"artifacts": _verify_completion(
-                        run, stage, attempt_id, record.evidence, _output_revisions(claimed), claimed,
+                        run, stage, attempt_id, record.evidence, _output_revisions(trusted), trusted,
                     )}
+                    if agent:
+                        result["execution"] = checkpoint["execution"]
                 except ValueError as exc:
                     raise RunStateError(f"Cannot recover {stage_id!r}: {exc}") from exc
             else:
@@ -483,6 +562,19 @@ class RunStore:
                 return _verified_transition(db, run, complete=True)
 
 
+@dataclass(frozen=True)
+class AttemptOriginal:
+    run_id: str
+    stage_id: str
+    attempt_id: str
+    purpose: str
+    artifact: str
+    producer_sequence: int | None
+    retained_path: str
+    digest: str
+    content: bytes
+
+
 class RunExecution:
     """Record one attempt while the caller holds the project lock."""
 
@@ -492,12 +584,14 @@ class RunExecution:
         self._stage: PlannedStage | None = None
         self._attempt_id: str | None = None
         self.inputs: dict[str, ArtifactEvidence] = {}
+        self.originals: dict[str, ArtifactEvidence] = {}
         self.output_paths: dict[str, tuple[Path, ...]] = {}
         self._evidence: dict[str, object] = {}
         self._finished = False
+        self._workspace = None
 
     def start(self, stage_id: str) -> str:
-        from .stage_evidence import prepare_outputs, resolve_inputs
+        from .stage_evidence import prepare_outputs, resolve_inputs, retain_inputs
 
         if self._stage is not None or self._finished:
             raise RunStateError("This execution already started an attempt")
@@ -509,24 +603,51 @@ class RunExecution:
         git = GitRevisions(root)
         inputs = resolve_inputs(self.snapshot, stage, git)
         checkout = git.head() if os.path.lexists(root / ".git") else None
-        paths, starting = prepare_outputs(self.snapshot, stage, inputs)
-        evidence = {"inputs": {name: asdict(item) for name, item in inputs.items()}, "starting_outputs": starting}
         attempt_id = uuid4().hex
+        paths, destinations = prepare_outputs(self.snapshot, stage, inputs, attempt_id)
+        originals = retain_inputs(self.snapshot, inputs)
+        if checkout is not None:
+            git.retain(self.snapshot.id, checkout)
+        reused = {
+            name: {raw: sha256(attempt_artifacts.read_file(root, raw)).hexdigest()
+                   for raw in self.snapshot.artifact_mapping[name]["paths"]}
+            for name in stage.outputs if self.snapshot.artifact_mapping[name].get("reuse_original")
+        }
+        evidence = {
+            "inputs": {name: asdict(item) for name, item in inputs.items()},
+            "originals": {name: asdict(item) for name, item in originals.items()},
+            "starting_outputs": {name: dict.fromkeys(files) for name, files in destinations.items() if files},
+            "links": _input_links(self.snapshot, stage), "checkout": checkout, "destinations": destinations,
+            "reused_originals": reused,
+        }
+        for name, files in paths.items():
+            for path in files:
+                relative = path.relative_to(root)
+                attempt_artifacts.inspect_path(root, relative.as_posix(), internal=True, fresh=True)
+                path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                if name in reused:
+                    original = path.relative_to(root / attempt_artifacts.attempt_directory(self.snapshot.id, attempt_id)
+                                                / "staging").as_posix()
+                    publish_new_file(root, relative, attempt_artifacts.read_file(root, original))
         with self._db:
             _append(self._db, self.snapshot, RecordKind.START, stage_id, attempt_id=attempt_id, payload={
-                **evidence, "links": _input_links(self.snapshot, stage), "claim": None, "checkout": checkout,
-                "destinations": {name: self.snapshot.artifact_mapping[name].get("paths", []) for name in stage.outputs},
+                **evidence, "claim": None,
             })
             _verified_transition(self._db, self.snapshot)
         self._stage = stage
         self._attempt_id = attempt_id
         self.inputs = inputs
+        self.originals = originals
         self.output_paths = paths
         self._evidence = evidence
         return attempt_id
 
     def verify_gates(self, stage: PlannedStage | None) -> None:
         _verify_gates(self._db, self.snapshot, stage)
+
+    @property
+    def has_publication(self) -> bool:
+        return bool(self._evidence.keys() & {"gate_pass", "artifact_publication"})
 
     def _require_approval(self, stage: PlannedStage, *, approved: bool) -> None:
         stage_id = stage.id
@@ -552,7 +673,7 @@ class RunExecution:
     ) -> dict[str, str]:
         """Record or reconcile a decision under the project lock."""
         from .approval_evidence import receipt_content, receipt_outputs
-        from .stage_evidence import capture_outputs
+        from .stage_evidence import retain_inputs, verify_original_index
 
         if type(approved) is not bool:
             raise RunStateError("Approval decision must be a boolean")
@@ -584,31 +705,39 @@ class RunExecution:
             raise RunStateError(f"Approval {stage_id!r} has a pending decision. Use its original action and review ID")
 
         artifacts = {}
+        receipt_id = pending["receipt_id"] if pending is not None else uuid4().hex
+        originals = {name: asdict(item) for name, item in retain_inputs(run, review.inputs).items()}
         if approved:
             content = receipt_content(run.id, stage_id, review_id, inputs, operator)
-            paths, artifacts = receipt_outputs(run, stage, review, content)
+            paths, artifacts = receipt_outputs(run, stage, receipt_id, content, fresh=pending is None)
             if pending is None:
-                pending = {"approval": decision, "inputs": inputs, "artifacts": artifacts, "receipt": content}
+                pending = {"approval": decision, "inputs": inputs, "artifacts": artifacts, "receipt": content,
+                           "receipt_id": receipt_id, "originals": originals}
                 with self._db:
                     _append(self._db, run, RecordKind.APPROVAL_PENDING, stage_id, payload={
                         "evidence": pending, "links": _input_links(run, stage),
                     })
                     _verified_transition(self._db, run)
                 run.stages[stage_id] = replace(record, evidence={**record.evidence, "pending_approval": pending})
-            elif (pending["inputs"], pending["artifacts"], pending["receipt"]) != (inputs, artifacts, content):
+            elif (pending["inputs"], pending["artifacts"], pending["receipt"], pending["originals"]) != (
+                inputs, artifacts, content, originals,
+            ):
                 raise ArtifactError(f"Approval {stage_id!r} pending evidence or receipt paths have changed")
             decision = pending["approval"]
             for files in paths.values():
                 for path in files:
-                    publish_file(path, pending["receipt"].encode())
+                    if not os.path.lexists(path):
+                        publish_new_file(run.project_root, path.relative_to(run.project_root), pending["receipt"].encode())
             if self.review_approval(stage).review_id != review_id:
                 raise ArtifactError(f"Approval {stage_id!r} review changed during publication")
-            if capture_outputs(run, stage, {}, GitRevisions(run.project_root)) != artifacts:
-                raise ArtifactError(f"Approval {stage_id!r} receipts changed during publication")
+            require_untracked_artifact_storage(run.project_root)
+            verify_original_index(run, artifacts)
+            verify_original_index(run, originals)
 
         with self._db:
             _append(self._db, run, RecordKind.APPROVAL, stage_id, payload={
-                "evidence": {"approval": decision, "inputs": inputs, "artifacts": artifacts},
+                "evidence": {"approval": decision, "inputs": inputs, "artifacts": artifacts,
+                             "receipt_id": receipt_id, "originals": originals},
                 "links": _input_links(run, stage),
             })
             _verified_transition(self._db, run, complete=True)
@@ -618,50 +747,86 @@ class RunExecution:
     def _record_gate_pass(
         self, revisions: Mapping[str, str], published: Mapping[str, ArtifactEvidence] | None = None,
     ) -> None:
-        from .stage_evidence import artifact_binding
-
         stage = self._stage
         if stage is None or stage.kind != "deterministic_gate" or self._finished or "gate_pass" in self._evidence:
             raise RunStateError("This execution has no unrecorded deterministic gate result")
-        assert self._attempt_id is not None
-        bindings = {name: artifact_binding(self.snapshot, name) for name in stage.outputs}
-        revision_names = {name for name, binding in bindings.items() if binding.kind == "revision"}
-        if not isinstance(revisions, Mapping) or revisions.keys() != revision_names:
-            raise ArtifactError("Trusted revision claims must match the declared revision outputs")
-        published = {} if published is None else published
-        if not isinstance(published, Mapping) or not all(
-            name in bindings and bindings[name].kind == "files" and isinstance(item, ArtifactEvidence)
-            for name, item in published.items()
-        ):
-            raise ArtifactError("Published evidence must reference declared file outputs")
-        try:
-            claimed = _validate_artifact_records(
-                {name: asdict(item) for name, item in published.items()}, tuple(published),
-            )
-        except (TypeError, ValueError, RecursionError) as exc:
-            raise ArtifactError(f"Invalid published output evidence: {exc}") from exc
-        artifacts = _verify_completion(self.snapshot, stage, self._attempt_id, self._evidence, revisions)
-        for name, item in claimed.items():
-            if artifacts.get(name) != item:
-                raise ArtifactError(f"Published output {name!r} differs from the trusted result")
-        gate_pass = {"version": GATE_PASS_VERSION, "attempt_id": self._attempt_id, "artifacts": artifacts}
-        _gate_pass(gate_pass, stage, self._attempt_id)
-        evidence = {**self._evidence, "gate_pass": gate_pass}
-        self._write_checkpoint(RecordKind.GATE_PASS, gate_pass)
-        self._evidence = evidence
+        self._seal(RecordKind.GATE_PASS, revisions, None, published or {})
 
-    def _record_review_publication(self, published: Mapping[str, ArtifactEvidence]) -> None:
-        stage = self._stage
-        if (
-            stage is None or stage.output_contract != REVIEW_RESPONSE or self._attempt_id is None
-            or self._finished or "review_publication" in self._evidence
-        ):
-            raise RunStateError("This execution cannot record a review publication")
-        claimed = {name: asdict(item) for name, item in published.items()}
-        evidence = {**self._evidence, "review_publication": claimed}
-        _verify_completion(self.snapshot, stage, self._attempt_id, evidence, {}, claimed)
-        self._write_checkpoint(RecordKind.REVIEW_PUBLICATION, claimed)
-        self._evidence = evidence
+    def _dispatch_agent(self, adapter, request: ExecutionRequest):
+        stage, attempt = self._stage, self._attempt_id
+        worker = attempt_artifacts.admitted_worker_identity(adapter)
+        if (stage is None or stage.kind != "agent" or attempt is None or self._finished
+                or not worker or "dispatch" in self._evidence
+                or (self._workspace is not None and worker != self._workspace.profile)):
+            raise RunStateError("Restricted worker qualification is required")
+        acquisition = agent_acquisition(stage)
+        if acquisition == "workspace" and self._workspace is None:
+            raise RunStateError("Restricted worker dispatch requires a prepared workspace handoff")
+        self._write_checkpoint(RecordKind.DISPATCH, {
+            "operation": attempt, "worker": worker, "acquisition": acquisition,
+            "workspace": self._workspace.dispatch_identity() if self._workspace is not None else None,
+        })
+        result = adapter.execute(request)
+        self._execution_result = execution_evidence(result)
+        self._execution_text = result.text
+        return result
+
+    def _prepare_workspace_handoff(self, profile: str, inputs: Mapping[str, bytes]):
+        from .trusted_import import prepare
+
+        stage, attempt = self._stage, self._attempt_id
+        if (stage is None or stage.kind != "agent" or stage.output_contract == REVIEW_RESPONSE or attempt is None
+                or self._finished or self._workspace is not None or "dispatch" in self._evidence):
+            raise ArtifactError("This attempt cannot reserve a restricted workspace handoff")
+        self._workspace, verified = prepare(self.snapshot, stage, attempt, self._evidence, profile, inputs)
+        return self._workspace, verified
+
+    def _seal_agent(self, worker: "RestrictedWorker | None" = None) -> None:
+        from .reviewer import publish_review_response
+
+        stage, attempt = self._stage, self._attempt_id
+        observed = getattr(self, "_execution_result", None)
+        dispatch = self._evidence.get("dispatch")
+        if (stage is None or attempt is None or self._finished or observed is None
+                or observed["status"] != ExecutionStatus.SUCCESS or dispatch is None
+                or "artifact_publication" in self._evidence
+                or not attempt_artifacts.verified_worker_effects(
+                    dispatch["worker"], self.snapshot.id, stage.id, attempt, observed,
+                )):
+            raise ArtifactError("Agent completion requires attributable execution and verified worker effects")
+        handoff = None
+        if dispatch["acquisition"] == "workspace":
+            from .restricted_worker import RestrictedWorker
+            from .trusted_import import import_outputs
+
+            completed = worker.completed_handoff if type(worker) is RestrictedWorker else None
+            if completed is None or self._workspace is None or completed.handoff is not self._workspace:
+                raise ArtifactError("Attempt requires a completed, runner-owned workspace handoff")
+            claims, handoff = import_outputs(
+                self.snapshot, stage, attempt, self._evidence, self._workspace, self.output_paths,
+                expected_capture=completed.capture_digest)
+        else:
+            claims = publish_review_response(
+                self.snapshot, stage, attempt, self._execution_text, self.inputs, self.output_paths,
+            )
+        self._seal(RecordKind.PUBLICATION, {}, observed, claims, handoff=handoff)
+
+    def _seal(self, kind: RecordKind, revisions: Mapping[str, str], execution: object,
+              claims: Mapping[str, ArtifactEvidence], *, handoff: Mapping | None = None) -> None:
+        from .stage_evidence import publish_outputs, resolve_inputs, verify_original_index
+
+        stage, attempt = self._stage, self._attempt_id
+        assert stage is not None and attempt is not None
+        run = self.snapshot
+        self.verify_gates(stage)
+        git = GitRevisions(run.project_root)
+        if resolve_inputs(run, stage, git) != self.inputs:
+            raise ArtifactError(f"Inputs for {stage.id!r} changed after the attempt started")
+        verify_original_index(run, self._evidence["originals"])
+        outputs = publish_outputs(run, stage, attempt, self._evidence, revisions, claims)
+        seal = publication_manifest(run, stage, attempt, self._evidence, outputs, execution, handoff=handoff)
+        _verify_completion(run, stage, attempt, {**self._evidence, kind.value: seal}, revisions, outputs)
+        self._write_checkpoint(kind, seal)
 
     def finish(self, status: StageStatus, evidence: Mapping[str, object]) -> None:
         stage = self._stage
@@ -683,24 +848,34 @@ class RunExecution:
         if status is StageStatus.SUCCEEDED:
             assert self._attempt_id is not None
             self.verify_gates(stage)
-            claimed = None
-            if stage.kind == "deterministic_gate":
-                gate_pass = self._evidence.get("gate_pass")
-                try:
-                    claimed = _gate_pass(gate_pass, stage, self._attempt_id)
-                except ValueError as exc:
-                    raise ArtifactError(str(exc)) from exc
+            checkpoint = self._evidence.get("gate_pass" if stage.kind == "deterministic_gate" else "artifact_publication")
+            if stage.kind == "agent" and (
+                checkpoint is None or saved.get("execution") != checkpoint["execution"]
+                or not attempt_artifacts.verified_worker_effects(
+                    checkpoint["owner"], self.snapshot.id, stage.id, self._attempt_id, checkpoint["execution"],
+                )
+            ):
+                raise ArtifactError("Agent completion requires a sealed publication and verified worker effects")
+            try:
+                claimed = _gate_pass(checkpoint, stage, self._attempt_id)
+            except ValueError as exc:
+                raise ArtifactError(str(exc)) from exc
             saved["artifacts"] = _verify_completion(
-                self.snapshot, stage, self._attempt_id, self._evidence, _output_revisions(claimed or {}), claimed,
+                self.snapshot, stage, self._attempt_id, self._evidence, _output_revisions(claimed), claimed,
             )
         self._write_outcome(status, saved)
         self._finished = True
 
     def _write_checkpoint(self, kind: RecordKind, payload: Mapping[str, object]) -> None:
         assert self._stage is not None and self._attempt_id is not None
-        with self._db:
-            _append(self._db, self.snapshot, kind, self._stage.id, attempt_id=self._attempt_id, payload=payload)
-            _verified_transition(self._db, self.snapshot)
+        try:
+            with self._db:
+                _append(self._db, self.snapshot, kind, self._stage.id, attempt_id=self._attempt_id, payload=payload)
+                _verified_transition(self._db, self.snapshot)
+        except (sqlite3.Error, TypeError, ValueError, OverflowError, RecursionError) as exc:
+            raise RunStateError(f"Cannot write attempt checkpoint for run {self.snapshot.id}: {exc}") from exc
+        key = "dispatch" if kind is RecordKind.DISPATCH else kind.value
+        self._evidence[key] = dict(payload)
 
     def _write_outcome(self, status: StageStatus, evidence: Mapping[str, object]) -> None:
         stage, attempt_id = self._stage, self._attempt_id

@@ -7,19 +7,20 @@ import tempfile
 import unittest
 from dataclasses import asdict, replace
 from fnmatch import fnmatchcase
+from hashlib import sha256
 from pathlib import Path
 from unittest.mock import Mock, patch
 from uuid import uuid4
 
 from harness.artifacts import capture_files, publish_new_file
 from harness.checks import SDLC_CHECKS
-from harness.execution import ExecutionResult, ExecutionStatus
+from harness.execution import ExecutionResult, ExecutionStatus, execution_evidence
 from harness.orchestration import AdvanceStatus, SequentialOrchestrator
 from harness.run_state import RunExecution, RunStateError, RunStore, StageStatus
 from harness.workflow import REVIEW_RESPONSE, REVIEW_STAGES, load_workflow
 
 from .test_orchestration import files, plan, stage
-from .state_fixtures import component_run, tamper
+from .state_fixtures import component_run, offline_workers, replace_record, staged_file, tamper
 
 
 REVIEWERS = tuple(sorted(REVIEW_STAGES))
@@ -30,6 +31,7 @@ REVISION = {"kind": "revision"}
 @unittest.skipUnless(os.name == "posix", "orchestration requires POSIX project locks")
 class ReviewerPublicationTests(unittest.TestCase):
     def setUp(self):
+        offline_workers(self)
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.store = RunStore(self.root)
         self.adapter = Mock()
@@ -89,6 +91,11 @@ class ReviewerPublicationTests(unittest.TestCase):
         return run
 
     def output(self, run, name):
+        producer = next(stage.id for stage in run.plan if name in stage.outputs)
+        saved = self.store.inspect(run.id).stages[producer].evidence
+        if name in saved.get("destinations", {}):
+            [path] = saved["destinations"][name]
+            return self.root / path
         return self.root / run.artifact_mapping[name]["paths"][0]
 
     def response(self, run, name, request, *, passed=True, alter=json.dumps):
@@ -96,9 +103,9 @@ class ReviewerPublicationTests(unittest.TestCase):
         self.assertEqual(record.status, StageStatus.IN_PROGRESS)
         self.assertEqual(request.role, f"{name}er")
         message = json.loads(request.prompt.split("\n\n", 1)[1])
-        expected_inputs = {"integrated-revision": self.baseline, "approved": run.artifact_mapping["approved"]["paths"]}
+        expected_inputs = {"integrated-revision": self.baseline, "approved": list(record.evidence["originals"]["approved"]["files"])}
         if name == "code-review":
-            expected_inputs["code-review-diff"] = run.artifact_mapping["code-review-diff"]["paths"]
+            expected_inputs["code-review-diff"] = list(record.evidence["originals"]["code-review-diff"]["files"])
         self.assertEqual(message["original_inputs"], expected_inputs)
         self.assertEqual(message["stage"], name)
         self.assertEqual(message.keys(), {"stage", "change_references", "original_inputs", "review_response"})
@@ -120,11 +127,10 @@ class ReviewerPublicationTests(unittest.TestCase):
         prompt = json.loads(request.prompt.split("\n\n", 1)[1])
         self.assertNotIn("review_response", prompt)
         [report] = prompt["json_reports"]
-        self.assertEqual(report["path"], "records/test-results.json")
+        self.assertTrue(report["path"].endswith("/staging/records/test-results.json"))
         self.assertEqual(report["template"]["attempt_id"], self.store.inspect(run.id).stages["testing"].attempt_id)
         for name in ("test-results", "defect-reports"):
-            path = self.output(run, name)
-            path.parent.mkdir(exist_ok=True)
+            path = staged_file(request, name)
             path.write_text(json.dumps({**report["template"], "passed": True}) if name == "test-results" else "None")
         return ExecutionResult(ExecutionStatus.SUCCESS, 0.1, text="QA summary")
 
@@ -138,7 +144,7 @@ class ReviewerPublicationTests(unittest.TestCase):
             outcome = self.runner.advance(run.id)
             self.assertEqual((outcome.status, outcome.stage_id), (AdvanceStatus.COMPLETED, name), outcome)
             record = RunStore(self.root).inspect(run.id).stages[name]
-            self.assertEqual(record.evidence["review_publication"], record.evidence["artifacts"])
+            self.assertEqual(record.evidence["artifact_publication"]["artifacts"], record.evidence["artifacts"])
             findings, result = f"{name}-findings", f"{name}-result"
             self.assertEqual(self.output(run, findings).read_text(), FINDINGS)
             self.assertEqual(json.loads(self.output(run, result).read_text()), {
@@ -195,7 +201,6 @@ class ReviewerPublicationTests(unittest.TestCase):
             (records / "dangling").symlink_to(records / "missing")
             (records / "nested-link").symlink_to(records, target_is_directory=True)
             (records / "outside-link").symlink_to(self.root.parent, target_is_directory=True)
-            os.link(self.root / "test_source.py", records / "test-link")
             foreign = "records/other-review.json"
             run = self.create(name, bindings={"another-review-result": files(foreign)})
             findings, result = f"{name}-findings", f"{name}-result"
@@ -215,6 +220,8 @@ class ReviewerPublicationTests(unittest.TestCase):
             }
             for problem, binding in cases.items():
                 with self.subTest(role=name, problem=problem):
+                    if problem == "hardlink":
+                        os.link(self.root / "test_source.py", records / "test-link")
                     mapping = {**run.artifact_mapping, findings: binding}
                     with tamper(self.store, "runs") as db:
                         db.execute("UPDATE runs SET artifact_mapping = ? WHERE id = ?", (json.dumps(mapping), run.id))
@@ -222,10 +229,12 @@ class ReviewerPublicationTests(unittest.TestCase):
                     self.assertIs(blocked.status, AdvanceStatus.BLOCKED, blocked)
                     self.assertIsNone(blocked.attempt_id)
                     self.adapter.execute.assert_not_called()
-                    self.assertFalse(self.output(run, result).exists())
+                    self.assertFalse((self.root / run.artifact_mapping[result]["paths"][0]).exists())
                     self.assertFalse((self.root / foreign).exists())
                     with tamper(self.store, "runs") as db:
                         db.execute("UPDATE runs SET artifact_mapping = ? WHERE id = ?", (json.dumps(run.artifact_mapping), run.id))
+                    if problem == "hardlink":
+                        (records / "test-link").unlink()
         self.assertEqual((records / "occupied.md").read_text(), FINDINGS)
         for path in ("source.py", "test_source.py", "approved.md"):
             self.assertEqual((self.root / path).read_text(), f"Original {path}\n")
@@ -257,18 +266,16 @@ class ReviewerPublicationTests(unittest.TestCase):
                 run = self.create(name)
                 self.adapter.execute.side_effect = lambda request: self.response(run, name, request)
 
-                link = os.link
-
-                def fail_result(source, destination, **kwargs):
-                    if destination.endswith(".json"):
+                def fail_result(root, destination, content):
+                    if destination.suffix == ".json":
                         raise OSError("Injected result publication failure")
-                    return link(source, destination, **kwargs)
+                    publish_new_file(root, destination, content)
 
-                with patch("harness.artifacts.os.link", side_effect=fail_result):
-                    self.assertIs(self.runner.advance(run.id).status, AdvanceStatus.FAILED)
+                with patch("harness.stage_evidence.publish_new_file", side_effect=fail_result):
+                    self.assertIs(self.runner.advance(run.id).status, AdvanceStatus.INTERRUPTED)
                 saved = self.store.inspect(run.id)
-                self.assertIs(saved.stages[name].status, StageStatus.FAILED)
-                self.assertNotIn("review_publication", saved.stages[name].evidence)
+                self.assertIs(saved.stages[name].status, StageStatus.IN_PROGRESS)
+                self.assertNotIn("artifact_publication", saved.stages[name].evidence)
                 self.assertNotIn("artifacts", saved.stages[name].evidence)
                 self.assertEqual(self.output(run, f"{name}-findings").read_text(), FINDINGS)
                 self.assertFalse(self.output(run, f"{name}-result").exists())
@@ -279,15 +286,15 @@ class ReviewerPublicationTests(unittest.TestCase):
     def test_existing_file_created_during_adapter_execution_blocks_both_publications(self):
         name = "code-review"
         run = self.create(name)
-        result_path = self.output(run, f"{name}-result")
-
         def occupied(request):
-            result_path.parent.mkdir()
+            result_path = self.output(run, f"{name}-result")
+            result_path.parent.mkdir(parents=True)
             result_path.write_text("Already owned")
             return self.response(run, name, request)
 
         self.adapter.execute.side_effect = occupied
         self.assertIs(self.runner.advance(run.id).status, AdvanceStatus.FAILED)
+        result_path = self.output(run, f"{name}-result")
         self.assertEqual(result_path.read_text(), "Already owned")
         self.assertFalse(self.output(run, f"{name}-findings").exists())
 
@@ -321,27 +328,30 @@ class ReviewerPublicationTests(unittest.TestCase):
         def substitute(root, path, content):
             publish_new_file(root, path, content)
             if path.suffix == ".json":
-                self.output(run, f"{name}-findings").write_text("Substituted findings")
+                findings = root / path.with_name(f"{name}-findings.md")
+                findings.chmod(0o600)
+                findings.write_text("Substituted findings")
 
         with patch("harness.reviewer.publish_new_file", side_effect=substitute):
             self.assertIs(self.runner.advance(run.id).status, AdvanceStatus.FAILED)
         evidence = self.store.inspect(run.id).stages[name].evidence
-        self.assertNotIn("review_publication", evidence)
+        self.assertNotIn("artifact_publication", evidence)
         self.assertNotIn("artifacts", evidence)
 
     def test_publication_never_follows_a_parent_link_replaced_after_validation(self):
         name = "design-review"
         run = self.create(name)
-        records = self.root / "records"
         outside = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.adapter.execute.side_effect = lambda request: self.response(run, name, request)
 
         def swap_parent(root, path, content):
-            records.symlink_to(outside, target_is_directory=True)
+            directory = root / path.parent
+            directory.rmdir()
+            directory.symlink_to(outside, target_is_directory=True)
             publish_new_file(root, path, content)
 
         with patch("harness.reviewer.publish_new_file", side_effect=swap_parent):
-            self.assertIs(self.runner.advance(run.id).status, AdvanceStatus.INTERRUPTED)
+            self.assertIs(self.runner.advance(run.id).status, AdvanceStatus.FAILED)
         self.assertEqual(list(outside.iterdir()), [])
 
     def test_git_ignored_tracked_path_is_rejected_even_when_absent_from_the_worktree(self):
@@ -377,14 +387,14 @@ class ReviewerPublicationTests(unittest.TestCase):
                         publish_new_file(root, path, content)
 
                     failure = (patch.object(RunExecution, "finish", side_effect=RunStateError("Commit interrupted"))
-                               if checkpoint else patch("harness.reviewer.publish_new_file", side_effect=interrupt))
+                               if checkpoint else patch("harness.stage_evidence.publish_new_file", side_effect=interrupt))
                     with failure:
                         outcome = self.runner.advance(run.id)
                     self.assertIs(outcome.status, AdvanceStatus.INTERRUPTED, outcome)
                     self.assertIs(self.runner.advance(run.id).status, AdvanceStatus.INTERRUPTED)
                     store = RunStore(self.root)
                     saved = store.inspect(run.id).stages[name].evidence
-                    self.assertEqual("review_publication" in saved, checkpoint)
+                    self.assertEqual("artifact_publication" in saved, checkpoint)
 
                     def recover(artifacts):
                         return store.resolve_interrupted(run.id, name, attempt_id=outcome.attempt_id,
@@ -397,12 +407,16 @@ class ReviewerPublicationTests(unittest.TestCase):
 
                     if checkpoint:
                         path = self.output(run, findings)
+                        path.chmod(0o600)
                         path.write_text("Substituted findings")
                         with self.assertRaises(RunStateError):
                             recover(capture())
                         path.write_text(FINDINGS)
-                        with self.assertRaisesRegex(RunStateError, "effect evidence"):
-                            recover(saved["review_publication"])
+                        with patch("harness.attempt_artifacts.verified_worker_effects", return_value=False):
+                            with self.assertRaisesRegex(RunStateError, "effect evidence"):
+                                recover(saved["artifact_publication"]["artifacts"])
+                        self.assertIs(recover(saved["artifact_publication"]["artifacts"]).stages[name].status,
+                                      StageStatus.SUCCEEDED)
                     else:
                         self.assertFalse(self.output(run, result).exists())
                         self.output(run, result).write_text(json.dumps({
@@ -422,6 +436,73 @@ class ReviewerPublicationTests(unittest.TestCase):
                 with self.assertRaisesRegex(RunStateError, "SDLC contract|effective scope"):
                     self.store.create(review_plan, artifact_mapping=mapping)
                 self.assertFalse(self.store.database_path.exists())
+
+    def test_review_recovery_rejects_matching_seal_and_files_that_contradict_execution(self):
+        name = "code-review"
+        for passed, member in ((False, "result"), (True, "result"), (True, "findings")):
+            with self.subTest(passed=passed, member=member):
+                self.setUp()
+                run = self.create(name)
+
+                def respond(request):
+                    result = self.response(run, name, request, passed=passed)
+                    observed.append(execution_evidence(result))
+                    return result
+
+                observed = []
+                self.adapter.execute.side_effect = respond
+                with patch.object(RunExecution, "finish", side_effect=RunStateError("Commit interrupted")):
+                    outcome = self.runner.advance(run.id)
+                self.assertIs(outcome.status, AdvanceStatus.INTERRUPTED)
+                held = self.store.inspect(run.id)
+                seal = held.stages[name].evidence["artifact_publication"]
+                artifact = f"{name}-{member}"
+                path = self.output(run, artifact)
+                original = path.read_bytes()
+                if member == "result":
+                    report = json.loads(original)
+                    report["passed"] = not passed
+                    replacement = (json.dumps(report) + "\n").encode()
+                else:
+                    replacement = b"Unverified fixture findings"
+
+                def set_bytes(content):
+                    path.chmod(0o600)
+                    path.write_bytes(content)
+                    relative = path.relative_to(self.root).as_posix()
+
+                    def update(payload):
+                        payload["artifacts"][artifact]["files"][relative] = sha256(content).hexdigest()
+                        return payload
+
+                    replace_record(self.store, run.id, name, "artifact_publication", update)
+                    return update
+
+                def recover():
+                    return RunStore(self.root).resolve_interrupted(
+                        run.id, name, attempt_id=outcome.attempt_id, operator="fixture", prior_work_stopped=True,
+                    )
+
+                expected = (seal["owner"], run.id, name, outcome.attempt_id, observed[0])
+                with patch("harness.attempt_artifacts.verified_worker_effects", side_effect=lambda *args: args == expected):
+                    set_bytes(replacement)
+                    with self.assertRaisesRegex(RunStateError, "differs from the verified reviewer response"):
+                        recover()
+                    after = self.store.inspect(run.id)
+                    self.assertEqual(after.holds, (outcome.attempt_id,))
+                    self.assertNotIn(name, after.producer_records)
+                    set_bytes(original)
+                    self.assertIs(recover().stages[name].status, StageStatus.SUCCEEDED)
+                    self.assertIs(self.store.inspect(run.id).stages[name].status, StageStatus.SUCCEEDED)
+
+                    def update_outcome(payload):
+                        update(payload["evidence"])
+                        return payload
+
+                    update = set_bytes(replacement)
+                    replace_record(self.store, run.id, name, "attempt_outcome", update_outcome)
+                    with self.assertRaisesRegex(RunStateError, "differs from the verified reviewer response"):
+                        RunStore(self.root).inspect(run.id)
 
     def test_inconsistent_reviewer_identity_cannot_disable_sdlc_validation(self):
         for stage_id, role in (("code-reveiw", "code-reviewer"), ("code-review", "security-reviewer")):
@@ -502,14 +583,17 @@ class ReviewerPermissionsTests(unittest.TestCase):
         repo = Path(__file__).resolve().parents[2]
         shutil.copyfile(repo / "opencode.jsonc", project / "opencode.jsonc")
         shutil.copytree(repo / "harness" / "roles", project / "harness" / "roles")
-        env = {key: val for key, val in os.environ.items() if not key.startswith(("OPENCODE_", "XDG_"))}
-        env.pop("PWD", None)
-        env.update({
+        env = {
+            "PATH": "/usr/bin:/bin",
+            "HOME": str(root / "home"),
+            "TMPDIR": str(root / "tmp"),
             "XDG_CONFIG_HOME": str(root / "config"), "XDG_DATA_HOME": str(root / "data"),
             "XDG_CACHE_HOME": str(root / "cache"), "XDG_STATE_HOME": str(root / "state"),
             "OPENCODE_DISABLE_MODELS_FETCH": "true", "OPENCODE_DISABLE_AUTOUPDATE": "true",
             "OPENCODE_DISABLE_DEFAULT_PLUGINS": "true",
-        })
+        }
+        (root / "home").mkdir()
+        (root / "tmp").mkdir()
 
         def opencode(*args):
             return subprocess.run([executable, *args], cwd=project, env=env, check=True,
@@ -520,11 +604,12 @@ class ReviewerPermissionsTests(unittest.TestCase):
         listing = opencode("agent", "list")
         for name in REVIEWERS:
             with self.subTest(role=name):
-                match = re.search(rf"^{name}er \(all\)\s*(\[.*?^\])", listing, re.MULTILINE | re.DOTALL)
+                match = re.search(rf"^{name}er \((?:all|primary)\)\s*(\[.*?^\])", listing, re.MULTILINE | re.DOTALL)
                 self.assertIsNotNone(match)
                 rules = json.loads(match[1])
                 for tool in ("edit", "bash", "task"):
                     matching = [rule for rule in rules if fnmatchcase(tool, rule["permission"])]
                     denial = {"permission": tool, "action": "deny", "pattern": "*"}
                     self.assertIn(denial, matching)
-                    self.assertTrue(all(rule["action"] == "deny" for rule in matching[matching.index(denial):]))
+                    self.assertTrue(all(rule["action"] == "deny" for rule in matching[matching.index(denial):]),
+                                    f"Effective {tool} permission permits an operation after its blanket denial")

@@ -8,9 +8,10 @@ from enum import StrEnum
 from pathlib import Path
 
 from .approval_evidence import ApprovalReview
+from . import attempt_artifacts
 from .artifacts import ArtifactError, ArtifactEvidence
 from .execution import AdapterTimeoutValidation, ExecutionAdapter, ExecutionRequest, ExecutionStatus, execution_evidence
-from .reviewer import publish_review_response, response_template
+from .reviewer import response_template
 from .run_state import (
     InterruptedAttemptError,
     PlannedStage,
@@ -133,7 +134,7 @@ class SequentialOrchestrator:
             except ValueError as exc:
                 return AdvanceResult(AdvanceStatus.BLOCKED, stage.id, diagnostics=str(exc))
 
-        if stage.kind == "agent" and getattr(type(self.adapter), "requires_worker_qualification", False) is True:
+        if stage.kind == "agent" and not attempt_artifacts.admitted_worker_identity(self.adapter):
             return AdvanceResult(AdvanceStatus.BLOCKED, stage.id, diagnostics="Restricted worker qualification is required")
 
         try:
@@ -150,6 +151,7 @@ class SequentialOrchestrator:
         paths = execution.output_paths
         evidence: dict[str, object] = {}
         revisions: Mapping[str, str] = {}
+        diagnostics = ""
         published: Mapping[str, ArtifactEvidence] = {}
         try:
             if handler is not None:
@@ -168,16 +170,14 @@ class SequentialOrchestrator:
             else:
                 assert stage.role is not None
                 request = ExecutionRequest(
-                    stage.role, _prompt(run, stage, attempt_id, inputs, paths), run.project_root, timeout,
+                    stage.role, _prompt(run, stage, attempt_id, execution.originals, paths), run.project_root, timeout,
                 )
-                result = self.adapter.execute(request)
+                result = execution._dispatch_agent(self.adapter, request)
                 evidence["execution"] = execution_evidence(result)
                 diagnostics = result.diagnostics
                 if result.status is ExecutionStatus.SUCCESS:
                     if stage.output_contract == REVIEW_RESPONSE:
-                        execution.verify_gates(stage)
-                        published = publish_review_response(run, stage, attempt_id, result.text, inputs, paths)
-                        execution._record_review_publication(published)
+                        execution._seal_agent()
                     status = AdvanceStatus.COMPLETED
                 elif result.status is ExecutionStatus.TIMEOUT:
                     status = AdvanceStatus.TIMED_OUT
@@ -204,8 +204,12 @@ class SequentialOrchestrator:
             try:
                 if status is AdvanceStatus.COMPLETED and handler is not None:
                     execution._record_gate_pass(revisions, published)
+                if status is AdvanceStatus.COMPLETED and stage.kind == "agent" and not execution.has_publication:
+                    execution._seal_agent()
                 execution.finish(persisted, evidence)
             except ArtifactError as exc:
+                if execution.has_publication:
+                    return AdvanceResult(AdvanceStatus.INTERRUPTED, stage.id, attempt_id, str(exc))
                 status = AdvanceStatus.BLOCKED
                 diagnostics = "\n".join(filter(None, (diagnostics, str(exc))))
                 evidence["diagnostics"] = diagnostics
@@ -243,6 +247,8 @@ def _prompt(
     run: RunSnapshot, stage: PlannedStage, attempt_id: str, inputs: Mapping[str, ArtifactEvidence],
     paths: Mapping[str, tuple[Path, ...]],
 ) -> str:
+    from .trusted_import import source_binding
+
     data = {
         "stage": stage.id,
         "change_references": run.change_refs,
@@ -261,11 +267,22 @@ def _prompt(
             "Do not write files, include destination paths, approve gates, or start a later stage.\n\n"
             + json.dumps(data, ensure_ascii=False, indent=2)
         )
-    generated, originals = {}, {}
+    generated, originals, sources = {}, {}, {}
     for name, files in paths.items():
-        outputs = originals if artifact_binding(run, name).reuse_original else generated
-        outputs[name] = [path.relative_to(run.project_root).as_posix() for path in files]
+        binding = artifact_binding(run, name)
+        if binding.paths and source_binding(run, stage, name, binding.paths[0]):
+            sources[name] = [f"/work/source/{raw}" for raw in binding.paths]
+        else:
+            outputs = originals if binding.reuse_original else generated
+            outputs[name] = [path.relative_to(run.project_root).as_posix() for path in files]
     data["expected_file_outputs"] = generated
+    source_instructions = ""
+    if sources:
+        data["source_tree_outputs"] = sources
+        source_instructions = (
+            "Keep source and test files under /work/source at the listed source_tree_outputs paths. "
+            "Write generated reports separately. Do not copy source or tests into the report output directory. "
+        )
     if originals:
         data["reused_original_outputs"] = originals
     report_instructions = ""
@@ -285,6 +302,7 @@ def _prompt(
         "Perform only the named SDLC stage in this project. Read the original inputs at the listed "
         "project-relative paths and use any recorded Git revisions. Write the expected file outputs. "
         "Preserve any reused originals exactly as provided. "
+        + source_instructions
         + report_instructions
         + "Report blockers to the operator. Do not approve gates or start a later stage.\n\n"
         + json.dumps(data, ensure_ascii=False, indent=2)

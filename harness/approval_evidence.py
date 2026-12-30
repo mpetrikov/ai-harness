@@ -1,14 +1,18 @@
 """Review snapshots and receipt evidence for human decisions."""
 
 import json
+import os
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from hashlib import sha256
 from pathlib import Path
 
-from .artifacts import ArtifactError, ArtifactEvidence, GitRevisions
+from .artifacts import (
+    ArtifactError, ArtifactEvidence, GitRevisions, require_artifact_destination, require_untracked_artifact_storage,
+)
+from .attempt_artifacts import inspect_path, receipt_directory, validate_templates
 from .run_state import PlannedStage, RunSnapshot
-from .stage_evidence import prepare_outputs, resolve_inputs
+from .stage_evidence import artifact_binding, resolve_inputs
 
 
 @dataclass(frozen=True)
@@ -56,9 +60,25 @@ def receipt_content(
 
 
 def receipt_outputs(
-    run: RunSnapshot, stage: PlannedStage, review: ApprovalReview, content: str,
+    run: RunSnapshot, stage: PlannedStage, receipt_id: str, content: str, *, fresh: bool,
 ) -> tuple[dict[str, tuple[Path, ...]], dict[str, dict]]:
-    paths, _ = prepare_outputs(run, stage, review.inputs)
+    validate_templates(run.artifact_mapping, set(stage.outputs))
+    require_untracked_artifact_storage(run.project_root)
+    directory = receipt_directory(run.id, receipt_id)
+    if fresh and os.path.lexists(run.project_root / directory):
+        raise ArtifactError(f"Receipt directory is already occupied: {receipt_id}")
+    paths = {}
+    for name in stage.outputs:
+        binding = artifact_binding(run, name)
+        if binding.kind != "files" or binding.reuse_original:
+            raise ArtifactError(f"Approval receipt {name!r} needs generated files")
+        if fresh:
+            for raw in binding.paths:
+                inspect_path(run.project_root, raw, fresh=True)
+                require_artifact_destination(run.project_root, Path(raw))
+        paths[name] = tuple(run.project_root / directory / raw for raw in binding.paths)
+        for path in paths[name]:
+            inspect_path(run.project_root, path.relative_to(run.project_root).as_posix(), internal=True, fresh=fresh)
     digest = sha256(content.encode()).hexdigest()
     evidence = {
         name: asdict(ArtifactEvidence("files", files={path.relative_to(run.project_root).as_posix(): digest

@@ -6,18 +6,23 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import asdict, replace
 from itertools import combinations
 from pathlib import Path
 from unittest.mock import Mock, patch
+from uuid import uuid4
 
+from harness.artifacts import capture_files
 from harness.execution import ExecutionResult, ExecutionStatus
+from harness.lifecycle import GATE_PASS_VERSION
 from harness.orchestration import AdvanceStatus, SequentialOrchestrator
 from harness.planning import MODES, Plan, build_plan
 from harness.project_state import open_sqlite, private_copy
 from harness.run_state import SCHEMA_VERSION, ProjectBusyError, RunStateError, RunStore, StageStatus
-from harness.tests.state_fixtures import bindings, init_git, insert_record, replace_record, tamper, writer_ownership
+from harness.tests.state_fixtures import (
+    bindings, finish_offline_agent, init_git, insert_record, offline_workers, replace_record, tamper, writer_ownership,
+)
 from harness.workflow import SCOPE_FLAGS, Stage, load_workflow
 
 
@@ -31,7 +36,8 @@ def generic(*stages):
 
 
 def files_in(directory):
-    return {path.name: path.read_bytes() for path in directory.iterdir()}
+    return {path.relative_to(directory): path.read_bytes() if path.is_file() else None
+            for path in directory.rglob("*")}
 
 
 @unittest.skipUnless(os.name == "posix", "project locks require POSIX")
@@ -144,7 +150,7 @@ class PlanAdmissionTests(unittest.TestCase):
                     self.store.create(candidate, artifact_mapping=mapping, ownership=ownership)
                 self.assertFalse(self.store.database_path.parent.exists())
         run = self.store.create(full, artifact_mapping=mapping, ownership=ownership)
-        with sqlite3.connect(self.store.database_path) as db:
+        with closing(sqlite3.connect(self.store.database_path)) as db:
             original = json.loads(db.execute("SELECT plan FROM runs WHERE id = ?", (run.id,)).fetchone()[0])
         variants = [{**original, "active": [asdict(item) for item in steps]} for steps in malformed]
         for limit in (True, 0, -1, 2**64):
@@ -167,6 +173,7 @@ class PlanAdmissionTests(unittest.TestCase):
         self.adapter.execute.assert_not_called()
 
     def test_generic_graph_has_unique_producers_and_explicit_edges(self):
+        offline_workers(self)
         first = stage(outputs=("draft",))
         for plan in (generic(first, stage("later", outputs=("draft",))),
                      generic(first, stage("later", inputs=("draft",)))):
@@ -409,13 +416,14 @@ class HistoryTests(unittest.TestCase):
                 run = store.create(plan, artifact_mapping={"proof": {"kind": "files", "paths": ["proof.txt"]}})
                 with store.execution(run.id) as execution:
                     execution.start("check")
-                    (root / "proof.txt").write_text("Original proof")
-                    execution._record_gate_pass({})
+                    execution.output_paths["proof"][0].write_text("Original proof")
+                    execution._record_gate_pass({}, {"proof": capture_files(root, "proof", execution.output_paths["proof"])})
                     execution.finish(StageStatus.SUCCEEDED, {})
                 self.assertEqual(store.inspect(run.id).next_stage().id, "other")
 
                 def substitute(files):
-                    files["different.txt"] = files.pop("proof.txt")
+                    [canonical] = files
+                    files["different.txt"] = files.pop(canonical)
 
                 def change_checkpoint(payload):
                     substitute(payload["artifacts"]["proof"]["files"])
@@ -482,13 +490,13 @@ class HistoryTests(unittest.TestCase):
                 self.assert_history_refused(store, run, "terminal outcome" if terminal else "overlapping attempt")
 
     def test_append_only_schema_and_foreign_producer_refusal(self):
+        offline_workers(self)
         plan = generic(stage(outputs=("draft",)), stage("later", inputs=("draft",), dependencies=("first",)))
         run = self.store.create(plan, artifact_mapping=bindings(plan))
         (self.root / "records").mkdir()
         with self.store.execution(run.id) as execution:
             attempt = execution.start("first")
-            (self.root / "records/draft").write_text("Attributable first output")
-            execution.finish(StageStatus.SUCCEEDED, {"execution": asdict(ExecutionResult(ExecutionStatus.SUCCESS, 0.1))})
+            finish_offline_agent(execution)
         with open_sqlite(self.store.database_path) as db:
             for statement in (
                 "UPDATE history SET payload = '{}'", "DELETE FROM history", "DELETE FROM runs",
@@ -505,6 +513,8 @@ class HistoryTests(unittest.TestCase):
 
 
 class LifecycleReplayTests(unittest.TestCase):
+    run_id = "a" * 32
+
     def replay(self, planned, entries):
         from harness.lifecycle import _replay
 
@@ -513,7 +523,7 @@ class LifecycleReplayTests(unittest.TestCase):
              "attempt_id": attempt_id, "payload": json.dumps(payload)}
             for sequence, (kind, iteration, stage_id, attempt_id, payload) in enumerate(entries, 1)
         )
-        return _replay("run", Path("/project"), planned, {}, (), rows)
+        return _replay(self.run_id, Path("/project"), planned, {}, (), rows)
 
     def test_retry_has_one_same_slot_successor_and_one_claim(self):
         from harness.plan_authority import PlanAuthority, PlannedStage
@@ -521,26 +531,28 @@ class LifecycleReplayTests(unittest.TestCase):
         gate = PlannedStage("check", "deterministic_gate", None, (), (), (), False)
         policy = {"technical_per_run": 8}
         authority = PlanAuthority((gate,), (), "generic", (), None, {}, policy)
-        start = {"inputs": {}, "links": {}, "starting_outputs": {}, "checkout": None, "destinations": {}, "claim": None}
+        start = {"inputs": {}, "links": {}, "starting_outputs": {}, "checkout": None, "destinations": {}, "claim": None,
+                 "originals": {}, "reused_originals": {}}
+        first, second = uuid4().hex, uuid4().hex
         failed = {"status": "failed", "evidence": {}, "resolution": None, "failure_kind": "technical"}
         history = [
-            ("attempt_started", 0, "check", "first", start),
-            ("attempt_outcome", 0, "check", "first", failed),
-            ("retry_authorized", 0, "check", "first", {}),
+            ("attempt_started", 0, "check", first, start),
+            ("attempt_outcome", 0, "check", first, failed),
+            ("retry_authorized", 0, "check", first, {}),
         ]
         state = self.replay(authority, history)
         self.assertEqual(state.authorized_retries, 1)
         self.assertEqual(state.next_stage(), gate)
         for invalid in (None, True, 2, 4):
             with self.subTest(claim=invalid), self.assertRaisesRegex(ValueError, "authorization claim"):
-                self.replay(authority, [*history, ("attempt_started", 0, "check", "second", {**start, "claim": invalid})])
+                self.replay(authority, [*history, ("attempt_started", 0, "check", second, {**start, "claim": invalid})])
         with self.assertRaisesRegex(ValueError, "eligible predecessor"):
             self.replay(authority, [*history, history[-1]])
-        successor = ("attempt_started", 0, "check", "second", {**start, "claim": 3})
-        self.assertEqual(self.replay(authority, [*history, successor]).holds, ("second",))
+        successor = ("attempt_started", 0, "check", second, {**start, "claim": 3})
+        self.assertEqual(self.replay(authority, [*history, successor]).holds, (second,))
         with self.assertRaisesRegex(ValueError, "allowance"):
-            self.replay(authority, [*history, successor, ("attempt_outcome", 0, "check", "second", failed),
-                                    ("retry_authorized", 0, "check", "second", {})])
+            self.replay(authority, [*history, successor, ("attempt_outcome", 0, "check", second, failed),
+                                    ("retry_authorized", 0, "check", second, {})])
 
     def test_remediation_is_linear_and_approval_use_survives_a_superseded_attempt(self):
         from harness.approval_evidence import receipt_content, review_id
@@ -552,30 +564,44 @@ class LifecycleReplayTests(unittest.TestCase):
         gate = PlannedStage("quality-gate", "deterministic_gate", None, ("writer",), (), (), False)
         policy = {"remediation_iterations": 2, "routes": {"writer": {"recheck": ["quality-gate"]}}}
         authority = PlanAuthority((approval, writer, gate), (), "sdlc", (), None, {}, policy)
-        review = review_id("run", "approved", {})
+        review = review_id(self.run_id, "approved", {})
         decision = {"operator": "fixture", "decision": "approve", "review_id": review,
                     "recorded_at": "2026-01-01T00:00:00+00:00"}
-        approved = {"approval": decision, "inputs": {}, "artifacts": {}}
-        pending = {**approved, "receipt": receipt_content("run", "approved", review, {}, "fixture")}
-        start = {"inputs": {}, "links": {}, "starting_outputs": {}, "checkout": None, "destinations": {}, "claim": None}
+        approved = {"approval": decision, "inputs": {}, "artifacts": {}, "receipt_id": uuid4().hex, "originals": {}}
+        pending = {**approved, "receipt": receipt_content(self.run_id, "approved", review, {}, "fixture")}
+        start = {"inputs": {}, "links": {}, "starting_outputs": {}, "checkout": None, "destinations": {}, "claim": None,
+                 "originals": {}, "reused_originals": {}}
+        first, check, next_attempt = uuid4().hex, uuid4().hex, uuid4().hex
         success = {"status": "succeeded", "evidence": {
             "artifacts": {}, "execution": execution_evidence(ExecutionResult(ExecutionStatus.SUCCESS, 1)),
         }, "resolution": None, "failure_kind": None}
+        checkpoint = {
+            "version": GATE_PASS_VERSION, "run_id": self.run_id, "stage_id": "writer", "attempt_id": first, "iteration": 0,
+            "operation": first, "outcome": "succeeded", "owner": "a" * 64,
+            "handoff": {"capture": "b" * 64, "source_delta": {}},
+            **success["evidence"],
+            **{key: start[key] for key in ("inputs", "originals", "links", "checkout", "destinations", "reused_originals")},
+        }
         failure = {"status": "failed", "evidence": {}, "resolution": None, "failure_kind": "product"}
         prefix = [
             ("approval_pending", 0, "approved", None, {"evidence": pending, "links": {}}),
             ("approval_decided", 0, "approved", None, {"evidence": approved, "links": {}}),
-            ("attempt_started", 0, "writer", "writer-0", start),
-            ("attempt_outcome", 0, "writer", "writer-0", success),
-            ("attempt_started", 0, "quality-gate", "gate-0", start),
-            ("gate_negative", 0, "quality-gate", "gate-0", {"version": 1, "inputs": {}, "links": {}}),
-            ("attempt_outcome", 0, "quality-gate", "gate-0", failure),
+            ("attempt_started", 0, "writer", first, start),
+            ("worker_dispatch", 0, "writer", first, {
+                "operation": first, "worker": "a" * 64, "acquisition": "workspace",
+                "workspace": {"inputs": "c" * 64, "unit": f"harness-worker-{first}.service", "intent": "d" * 64},
+            }),
+            ("artifact_publication", 0, "writer", first, checkpoint),
+            ("attempt_outcome", 0, "writer", first, success),
+            ("attempt_started", 0, "quality-gate", check, start),
+            ("gate_negative", 0, "quality-gate", check, {"version": GATE_PASS_VERSION, "inputs": {}, "links": {}}),
+            ("attempt_outcome", 0, "quality-gate", check, failure),
         ]
         for parent, child in ((1, 2), (0, 2), (0, True), (0, 0)):
             with self.subTest(parent=parent, child=child), self.assertRaisesRegex(ValueError, "iteration"):
-                self.replay(authority, [*prefix, ("remediation_authorized", parent, "quality-gate", "gate-0",
+                self.replay(authority, [*prefix, ("remediation_authorized", parent, "quality-gate", check,
                                                  {"target": "writer", "child": child})])
-        child = ("remediation_authorized", 0, "quality-gate", "gate-0", {"target": "writer", "child": 1})
+        child = ("remediation_authorized", 0, "quality-gate", check, {"target": "writer", "child": 1})
         state = self.replay(authority, [*prefix, child])
         self.assertEqual(state.iteration, 1)
         self.assertEqual(state.next_stage(), writer)
@@ -584,8 +610,8 @@ class LifecycleReplayTests(unittest.TestCase):
         replacement = ("approval_pending", 1, "approved", None, {"evidence": pending, "links": {}})
         with self.assertRaisesRegex(ValueError, "already used approval"):
             self.replay(authority, [*prefix, child, replacement])
-        second = ("attempt_started", 1, "writer", "writer-1", {**start, "claim": 8})
+        second = ("attempt_started", 1, "writer", next_attempt, {**start, "claim": 10})
         state = self.replay(authority, [*prefix, child, second])
-        self.assertEqual(state.holds, ("writer-1",))
+        self.assertEqual(state.holds, (next_attempt,))
         with self.assertRaisesRegex(ValueError, "foreign or future iteration"):
             self.replay(authority, [*prefix, child, child])

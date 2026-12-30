@@ -26,9 +26,31 @@ strict OpenSpec validation of 5 of 5 items.
 
 Depends on 1. Accept when only a qualified worker can dispatch and only complete verified outputs activate. Review denied access and provenance before using any agent stage with real credentials.
 
-- [ ] 2.1 Qualify the approved restricted-worker design on disposable WSL data. With a real local restricted worker and fake credentials, test denial of protected writes, rename or link swaps, transient replacement, deletion, inherited handle and socket access, WSL host paths and surviving descendants. Verify read-only originals, owned output transfer, protected Git metadata and runner state. Record OpenCode preflight, credential and provider capability prerequisites. Keep live dispatch gated until qualified. Offline work on the other stage 2 tasks and fixture-based verification can proceed while qualification is pending.
-- [ ] 2.2 Reserve fresh attempt and receipt paths, implement the verified originals index, and retain source snapshots and Git objects. Test path aliases and collisions, stale ambient and embedded paths, attempt-local staging, historical reads after source changes and Git collection, and retention of partial bytes.
-- [ ] 2.3 Implement one attributable completion and sealed publication contract for all agent outputs and trusted check checkpoints. Test no-dispatch crashes, forged post-crash QA files, genuine sealed execution before SQLite outcome commit, partial pair publication and missing inputs. Ensure only a complete checkpoint plus verified effects can recover.
+- [x] 2.1 Qualify the approved restricted-worker design on disposable WSL data. With a real local restricted worker and fake credentials, test denial of protected writes, rename or link swaps, transient replacement, deletion, inherited handle and socket access, WSL host paths and surviving descendants. Verify read-only originals, owned output transfer, protected Git metadata and runner state. Record OpenCode preflight, credential and provider capability prerequisites. Keep live dispatch gated until qualified. Offline work on the other stage 2 tasks and fixture-based verification can proceed while qualification is pending.
+- [x] 2.2 Reserve fresh attempt and receipt paths, implement the verified originals index, and retain source snapshots and Git objects. Test path aliases and collisions, stale ambient and embedded paths, attempt-local staging, historical reads after source changes and Git collection, and retention of partial bytes.
+- [x] 2.3 Implement one attributable completion and sealed publication contract for all agent outputs and trusted check checkpoints. Test no-dispatch crashes, forged post-crash QA files, genuine sealed execution before SQLite outcome commit, partial pair publication and missing inputs. Ensure only a complete checkpoint plus verified effects can recover.
+
+Stage 2 uses SQLite schema 4. The verified originals index, retained Git
+commits and sealed publication checkpoints are implemented. The
+[Block D implementation](review-stage-2-fixes-d.md) corrected N1, the
+remaining issue under F6 and R3. The
+[independent Block D follow-up](review-stage-2-block-d-followup.md)
+resolved N1, F6 and R3 and returned **PASS** for Stage 2 offline
+acceptance. Tasks 2.1 (offline qualification), 2.2 and 2.3 are accepted.
+The independent run passed 20 targeted tests, 10 additional disposable
+probes, 229 full offline tests with zero skips, and all 5 strict
+OpenSpec items. See the [session handoff](handoff.md).
+
+Task 2.1 acceptance covers the approved disposable WSL offline contract:
+[WSL2 Bubblewrap qualification](worker-isolation-runtime-qualification.md),
+[offline launcher](worker-isolation-launcher-implementation.md),
+[runner-controlled import](worker-isolation-trusted-import.md), and
+[native OpenCode fake-provider E2E](worker-isolation-fake-provider-e2e.md).
+Real-provider qualification still requires an approved live profile,
+enforced provider-specific egress, scoped OpenAI OAuth and DeepSeek
+credentials, equivalent preflight and execution controls, and attributable
+effect verification. Production worker admission and live dispatch remain
+blocked. Stage 3 offline implementation is eligible but has not started.
 
 ## 3. Technical retry and effect clearance
 

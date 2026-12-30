@@ -7,13 +7,14 @@ from dataclasses import asdict, replace
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from harness.artifacts import ArtifactError, capture_files, publish_file
+from harness.artifacts import ArtifactError, capture_files, publish_new_file
+from harness.attempt_artifacts import attempt_directory
 from harness.checks import SDLC_CHECKS
 from harness.execution import ExecutionResult, ExecutionStatus
 from harness.orchestration import AdvanceStatus, SequentialOrchestrator, decide_approval, inspect_approval
 from harness.run_state import RunExecution, RunStateError, RunStore, StageStatus
 from harness.tests.test_orchestration import files, plan, stage
-from .state_fixtures import component_run, replace_record
+from .state_fixtures import component_run, replace_record, offline_workers, saved_file, staged_file
 
 
 REPORT_STAGES = {
@@ -28,6 +29,7 @@ REVISION = {"kind": "revision"}
 @unittest.skipUnless(os.name == "posix", "orchestration requires POSIX project locks")
 class GateProvenanceTests(unittest.TestCase):
     def new_project(self):
+        offline_workers(self)
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.store = RunStore(self.root)
         self.adapter = Mock()
@@ -77,6 +79,11 @@ class GateProvenanceTests(unittest.TestCase):
             self.adapter.execute.side_effect = self.write_outputs
             self.completed(run, "backend-implementation")
             self.completed(run, "frontend-implementation")
+            for scope in ("backend", "frontend"):
+                for suffix in ("changes", "unit-tests"):
+                    name = f"{scope}-{suffix}"
+                    original = saved_file(self.store, run, f"{scope}-implementation", name)
+                    (self.root / "records" / name).write_bytes(original.read_bytes())
         return run
 
     def test_indirect_dependent_recovery_and_completion_require_the_integrated_checkout(self):
@@ -226,7 +233,8 @@ class GateProvenanceTests(unittest.TestCase):
         (self.root / "modified.txt").write_text("Uncommitted change\n")
         self.completed(run, "integration")
 
-        diff = (self.root / "records/review.diff").read_bytes()
+        diff_path = saved_file(self.store, run, "integration", "code-review-diff")
+        diff = diff_path.read_bytes()
         self.assertTrue(diff.startswith(f"Baseline: {baseline}\nCandidate: {candidate}\n\n".encode()))
         for line in (
             b"diff --git a/deleted.txt b/deleted.txt\ndeleted file mode",
@@ -241,7 +249,7 @@ class GateProvenanceTests(unittest.TestCase):
         self.completed(run, "review")
         message = json.loads(self.adapter.execute.call_args.args[0].prompt.split("\n\n", 1)[1])
         self.assertEqual(message["original_inputs"], {
-            "integrated-revision": candidate, "code-review-diff": ["records/review.diff"],
+            "integrated-revision": candidate, "code-review-diff": [diff_path.relative_to(self.root).as_posix()],
         })
 
     def test_review_diff_rejects_a_recorded_baseline_that_is_not_a_commit(self):
@@ -264,7 +272,7 @@ class GateProvenanceTests(unittest.TestCase):
                 path = self.root / relative
                 if existing:
                     path.write_text("Previous review diff")
-                self.assertIs(self.runner.advance(run.id).status, AdvanceStatus.FAILED)
+                self.assertIs(self.runner.advance(run.id).status, AdvanceStatus.BLOCKED)
                 if existing:
                     self.assertEqual(path.read_text(), "Previous review diff")
                 else:
@@ -274,7 +282,8 @@ class GateProvenanceTests(unittest.TestCase):
         self.new_project()
         run = self.create_candidate_run(diff="records/review.diff")
         self.completed(run, "integration")
-        path = self.root / "records/review.diff"
+        path = saved_file(self.store, run, "integration", "code-review-diff")
+        path.chmod(0o600)
         original = path.read_bytes()
         self.assertEqual(
             original,
@@ -309,7 +318,9 @@ class GateProvenanceTests(unittest.TestCase):
             self.runner.advance(run.id)
         record = self.store.inspect(run.id).stages["integration"]
         self.assertIs(record.status, StageStatus.IN_PROGRESS)
-        path = self.root / "records/review.diff"
+        [path] = record.evidence["destinations"]["code-review-diff"]
+        path = self.root / path
+        path.chmod(0o600)
         original = path.read_bytes()
         store = RunStore(self.root)
 
@@ -361,11 +372,10 @@ class GateProvenanceTests(unittest.TestCase):
         self.completed(run, "integration")
         return run
 
-    def write_report(self, run, name, **overrides):
+    def write_report(self, run, name, request, **overrides):
         artifact = REPORT_STAGES[name]
         record = self.store.inspect(run.id).stages[name]
-        [path] = run.artifact_mapping[artifact]["paths"]
-        (self.root / path).write_text(json.dumps({
+        staged_file(request, artifact).write_text(json.dumps({
             "artifact_id": artifact, "stage_id": name, "attempt_id": record.attempt_id,
             "passed": True, "revision": self.baseline, **overrides,
         }))
@@ -374,7 +384,7 @@ class GateProvenanceTests(unittest.TestCase):
     def produce_reports(self, run, **last_overrides):
         for name in REPORT_STAGES:
             overrides = last_overrides if name == "security-review" else {}
-            self.adapter.execute.side_effect = lambda request: self.write_report(run, name, **overrides)
+            self.adapter.execute.side_effect = lambda request: self.write_report(run, name, request, **overrides)
             self.completed(run, name)
         self.adapter.execute.side_effect = None
 
@@ -404,8 +414,10 @@ class GateProvenanceTests(unittest.TestCase):
                     elif drift == "dirty":
                         (self.root / "untracked").touch()
                     else:
-                        filename = "security-review-result.json" if drift == "report" else "quality.json"
-                        path = self.root / "records" / filename
+                        producer, artifact = (("security-review", "security-review-result") if drift == "report"
+                                              else ("quality-gate", "quality-gate-evidence"))
+                        path = saved_file(self.store, run, producer, artifact)
+                        path.chmod(0o600)
                         original = path.read_bytes()
                         path.write_bytes(b"Revised quality evidence")
                     saved = self.store.inspect(run.id)
@@ -443,26 +455,26 @@ class GateProvenanceTests(unittest.TestCase):
                 qa = "records/test-results.json"
                 review = "records/code-review-result.json"
                 if alias == "symlink":
-                    (self.root / review).symlink_to(Path(qa).name)
+                    (self.root / qa).symlink_to(Path(review).name)
                 elif alias == "hard-link":
                     (self.root / qa).write_text("Original")
                     os.link(self.root / qa, self.root / review)
                 run = self.create_quality_run(bindings={"code-review-result": files(qa if alias == "path" else review)})
                 blocked = self.runner.advance(run.id)
                 self.assertIs(blocked.status, AdvanceStatus.BLOCKED)
-                self.assertIn("share a file", blocked.diagnostics)
+                self.assertRegex(blocked.diagnostics, "overlaps|unaliased")
                 self.adapter.execute.assert_not_called()
 
     def test_report_alias_is_rechecked_when_quality_consumes_evidence(self):
         self.new_project()
         run = self.create_quality_run()
         self.produce_reports(run)
-        report = self.root / "records/code-review-result.json"
+        report = saved_file(self.store, run, "code-review", "code-review-result")
         report.unlink()
-        os.link(self.root / "records/test-results.json", report)
+        os.link(saved_file(self.store, run, "testing", "test-results"), report)
         blocked = self.runner.advance(run.id)
         self.assertIs(blocked.status, AdvanceStatus.BLOCKED)
-        self.assertIn("share a file", blocked.diagnostics)
+        self.assertIn("unaliased", blocked.diagnostics)
         self.assertFalse((self.root / "records/quality.json").exists())
 
     def test_mismatched_report_identity_is_rejected(self):
@@ -473,7 +485,7 @@ class GateProvenanceTests(unittest.TestCase):
             with self.subTest(overrides=overrides):
                 self.new_project()
                 run = self.create_quality_run()
-                self.adapter.execute.side_effect = lambda request: self.write_report(run, "testing", **overrides)
+                self.adapter.execute.side_effect = lambda request: self.write_report(run, "testing", request, **overrides)
                 blocked = self.runner.advance(run.id)
                 self.assertIs(blocked.status, AdvanceStatus.BLOCKED)
                 self.assertIs(self.store.inspect(run.id).stages["testing"].status, StageStatus.FAILED)
@@ -488,6 +500,7 @@ class GateProvenanceTests(unittest.TestCase):
                 path = self.root / "records/quality.json"
                 self.assertIs(result.status, AdvanceStatus.COMPLETED if passed else AdvanceStatus.FAILED)
                 if passed:
+                    path = saved_file(self.store, run, "quality-gate", "quality-gate-evidence")
                     self.assertEqual(json.loads(path.read_bytes())["revision"], self.baseline)
                 else:
                     self.assertFalse(path.exists())
@@ -501,7 +514,9 @@ class GateProvenanceTests(unittest.TestCase):
                     self.produce_reports(run)
                     self.completed(run, "quality-gate")
                     original = self.store.inspect(run.id).stages["quality-gate"]
-                    report = self.root / f"records/{artifact}.json"
+                    producer = next(name for name, output in REPORT_STAGES.items() if output == artifact)
+                    report = saved_file(self.store, run, producer, artifact)
+                    report.chmod(0o600)
                     content = report.read_bytes()
                     if removed:
                         report.unlink()
@@ -532,7 +547,9 @@ class GateProvenanceTests(unittest.TestCase):
                 self.completed(run, "prepare-release")
                 if finished:
                     self.completed(run, "release")
-                (self.root / "records/quality.json").write_text("Different evidence")
+                file = saved_file(self.store, run, "quality-gate", "quality-gate-evidence")
+                file.chmod(0o600)
+                file.write_text("Different evidence")
                 result = self.runner.advance(run.id)
                 self.assertIs(result.status, AdvanceStatus.BLOCKED)
                 self.assertEqual(result.stage_id, None if finished else "release")
@@ -556,8 +573,9 @@ class GateProvenanceTests(unittest.TestCase):
             with self.subTest(change=change):
                 self.new_project()
                 output = self.root / "records" / "draft"
-                output.write_text("Original")
                 reuse = change in ("valid-reuse", "changed-original")
+                if reuse:
+                    output.write_text("Original")
                 mapping = {"draft": {**files("records/draft"), "reuse_original": reuse}}
                 run = self.store.create(plan(
                     stage("author", outputs=("draft",)),
@@ -578,8 +596,9 @@ class GateProvenanceTests(unittest.TestCase):
                 elif change == "wrong-path":
                     evidence["starting_outputs"]["draft"] = {"records/other": None}
                 elif change == "changed-original":
-                    evidence["starting_outputs"]["draft"]["records/draft"] = "0" * 64
+                    evidence["reused_originals"]["draft"]["records/draft"] = "0" * 64
                 def change_start(payload):
+                    payload["reused_originals"] = evidence["reused_originals"]
                     if "starting_outputs" in evidence:
                         payload["starting_outputs"] = evidence["starting_outputs"]
                     else:
@@ -587,8 +606,8 @@ class GateProvenanceTests(unittest.TestCase):
                     return payload
                 replace_record(self.store, run.id, "author", "attempt_started", change_start)
                 store = RunStore(self.root)
-                if change in ("missing", "missing-artifact", "wrong-path"):
-                    reason = "starting_outputs|starting output"
+                if change != "valid-reuse":
+                    reason = "starting_outputs|starting output|reused original"
                     with self.assertRaisesRegex(RunStateError, reason):
                         store.inspect(run.id)
                     denied = SequentialOrchestrator(store, self.adapter).advance(run.id)
@@ -599,17 +618,10 @@ class GateProvenanceTests(unittest.TestCase):
                 runner = SequentialOrchestrator(store, self.adapter)
                 result = runner.advance(run.id)
                 self.adapter.execute.assert_not_called()
-                if change == "valid-reuse":
-                    self.assertIs(result.status, AdvanceStatus.WAITING_APPROVAL)
-                    decide_approval(store, run.id, "approve", approved=True, review_id=result.approval.review_id)
-                    self.assertIs(runner.advance(run.id).status, AdvanceStatus.COMPLETED)
-                    self.assertIs(runner.advance(run.id).status, AdvanceStatus.RUN_COMPLETE)
-                else:
-                    self.assertIs(result.status, AdvanceStatus.BLOCKED)
-                    self.assertIn("production evidence", result.diagnostics)
-                    with self.assertRaisesRegex(ArtifactError, "production evidence"):
-                        inspect_approval(store, run.id, "approve")
-                    self.assertIs(store.inspect(run.id).stages["next"].status, StageStatus.PENDING)
+                self.assertIs(result.status, AdvanceStatus.WAITING_APPROVAL)
+                decide_approval(store, run.id, "approve", approved=True, review_id=result.approval.review_id)
+                self.assertIs(runner.advance(run.id).status, AdvanceStatus.COMPLETED)
+                self.assertIs(runner.advance(run.id).status, AdvanceStatus.RUN_COMPLETE)
 
     def test_agent_without_starting_evidence_blocks_completion(self):
         self.new_project()
@@ -634,12 +646,12 @@ class GateProvenanceTests(unittest.TestCase):
                 run = self.create_quality_run()
                 artifact = "test-results"
                 path = self.root / f"records/{artifact}.json"
-                path.write_text("Old report")
                 if interrupted:
                     self.adapter.execute.side_effect = KeyboardInterrupt
                     with self.assertRaises(KeyboardInterrupt):
                         self.runner.advance(run.id)
                     record = self.store.inspect(run.id).stages["testing"]
+                    path.write_text("Old report")
                     evidence = {artifact: asdict(capture_files(self.root, artifact, (path,)))}
                     with self.assertRaisesRegex(RunStateError, "effect evidence"):
                         self.store.resolve_interrupted(
@@ -649,10 +661,11 @@ class GateProvenanceTests(unittest.TestCase):
                     other = self.store.create(plan(replace(stage("other"), role="unrelated-fixture")), artifact_mapping={})
                     self.assertIs(self.runner.advance(other.id).status, AdvanceStatus.INTERRUPTED)
                 else:
+                    path.write_text("Old report")
                     blocked = self.runner.advance(run.id)
-                    self.assertIn("was not produced by this attempt", blocked.diagnostics)
+                    self.assertIn("fresh artifact", blocked.diagnostics)
                     self.assertIs(blocked.status, AdvanceStatus.BLOCKED)
-                    self.assertIs(self.runner.advance(run.id).status, AdvanceStatus.INTERRUPTED)
+                    self.adapter.execute.assert_not_called()
                 self.assertEqual(path.read_text(), "Old report")
 
     def test_original_reuse_requires_explicit_contract_and_exact_bytes(self):
@@ -677,24 +690,26 @@ class GateProvenanceTests(unittest.TestCase):
                 else:
                     self.completed(run, "document")
                     message = json.loads(self.adapter.execute.call_args.args[0].prompt.split("\n\n", 1)[1])
-                    self.assertEqual(message["reused_original_outputs"], {"original": ["records/original.md"]})
+                    [path] = message["reused_original_outputs"]["original"]
+                    self.assertTrue(path.endswith("/staging/records/original.md"))
                     self.assertEqual(message["expected_file_outputs"], {})
                     evidence = self.store.inspect(run.id).stages["document"].evidence
-                    self.assertEqual(evidence["starting_outputs"]["original"], evidence["artifacts"]["original"]["files"])
+                    self.assertEqual(list(evidence["reused_originals"]["original"].values()),
+                                     list(evidence["artifacts"]["original"]["files"].values()))
 
     def test_recovery_refuses_new_report_without_attributable_completion(self):
         self.new_project()
         run = self.create_quality_run()
 
         def interrupt(request):
-            self.write_report(run, "testing")
+            self.write_report(run, "testing", request)
             raise KeyboardInterrupt
 
         self.adapter.execute.side_effect = interrupt
         with self.assertRaises(KeyboardInterrupt):
             self.runner.advance(run.id)
         record = self.store.inspect(run.id).stages["testing"]
-        path = self.root / "records/test-results.json"
+        path = self.root / attempt_directory(run.id, record.attempt_id) / "staging/records/test-results.json"
         report = asdict(capture_files(self.root, "test-results", (path,)))
         with self.assertRaisesRegex(RunStateError, "effect evidence"):
             self.store.resolve_interrupted(
@@ -712,23 +727,26 @@ class GateProvenanceTests(unittest.TestCase):
                 if conflict == "existing":
                     (self.root / output).write_bytes(b"Unrelated content")
                 run = self.create_quality_run(output=output)
-                self.produce_reports(run)
-                original = (self.root / output).read_bytes()
+                if conflict == "existing":
+                    self.produce_reports(run)
                 failure = self.runner.advance(run.id)
-                expected = "share a file" if conflict == "input" else "already contains different content"
+                expected = "overlaps" if conflict == "input" else "fresh artifact"
                 self.assertIn(expected, failure.diagnostics)
-                self.assertEqual((self.root / output).read_bytes(), original)
+                if conflict == "existing":
+                    self.assertEqual((self.root / output).read_bytes(), b"Unrelated content")
+                else:
+                    self.assertFalse((self.root / output).exists())
                 self.assertIs(self.runner.advance(run.id).status, AdvanceStatus.BLOCKED)
-                self.assertEqual(self.adapter.execute.call_count, len(REPORT_STAGES))
+                self.assertEqual(self.adapter.execute.call_count, 0 if conflict == "input" else len(REPORT_STAGES))
 
     def test_interrupted_atomic_publication_exposes_no_final_file(self):
         self.new_project()
         run = self.create_quality_run()
         self.produce_reports(run)
 
-        def interrupt(source, destination):
-            self.assertTrue(json.loads(source.read_bytes())["passed"])
-            self.assertFalse(destination.exists())
+        def interrupt(source, destination, **kwargs):
+            with self.assertRaises(FileNotFoundError):
+                os.stat(destination, dir_fd=kwargs["dst_dir_fd"])
             raise KeyboardInterrupt
 
         with patch("harness.artifacts.os.link", side_effect=interrupt):
@@ -744,11 +762,13 @@ class GateProvenanceTests(unittest.TestCase):
         run = self.create_quality_run()
         self.produce_reports(run)
 
-        def replace_content(path, content):
-            publish_file(path, content)
+        def replace_content(root, relative, content):
+            publish_new_file(root, relative, content)
+            path = root / relative
+            path.chmod(0o600)
             path.write_bytes(b"Different bytes")
 
-        with patch("harness.checks.publish_file", side_effect=replace_content):
+        with patch("harness.checks.publish_new_file", side_effect=replace_content):
             blocked = self.runner.advance(run.id)
         self.assertIn("differs from the trusted result", blocked.diagnostics)
         gate = self.store.inspect(run.id).stages["quality-gate"]

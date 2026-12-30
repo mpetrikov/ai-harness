@@ -11,7 +11,8 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from harness.__main__ import main
-from harness.artifacts import publish_file
+from harness.artifacts import publish_new_file
+from harness.attempt_artifacts import attempt_directory
 from harness.checks import SDLC_CHECKS
 from harness.execution import ExecutionResult, ExecutionStatus
 from harness.orchestration import AdvanceStatus, SequentialOrchestrator, decide_approval, inspect_approval
@@ -19,12 +20,13 @@ from harness.planning import build_plan
 from harness.run_state import ProjectBusyError, RunStateError, RunStore, StageStatus
 from harness.tests.test_orchestration import files, plan, stage
 from harness.workflow import load_workflow
-from .state_fixtures import writer_ownership
+from .state_fixtures import bindings as fixture_bindings, offline_workers, saved_file, writer_ownership
 
 
 @unittest.skipUnless(os.name == "posix", "approval requires POSIX project locks")
 class ApprovalTests(unittest.TestCase):
     def setUp(self):
+        offline_workers(self)
         import pwd
 
         self.operator = pwd.getpwuid(os.geteuid()).pw_name
@@ -101,7 +103,7 @@ class ApprovalTests(unittest.TestCase):
                 self.assertFalse((self.root / "records/decision.json").exists())
         decide_approval(self.store, run.id, "review-gate", approved=True, review_id=review.review_id)
         saved = self.store.inspect(run.id)
-        receipt = self.root / "records/decision.json"
+        receipt = saved_file(self.store, run, "review-gate", "decision")
         original_receipt = receipt.read_bytes()
         self.original.write_text("Changed since approval", encoding="utf-8")
         valid = {"stage_id": "review-gate", "operator": self.operator, "review_id": review.review_id,
@@ -131,9 +133,11 @@ class ApprovalTests(unittest.TestCase):
         runner = SequentialOrchestrator(self.store, self.adapter)
         self.assertIn("Approval 'review-gate' is stale", runner.advance(run.id).diagnostics)
         self.adapter.execute.assert_not_called()
-        (self.root / "records/decision.json").rename(self.root / "records/old-decision.json")
+        previous_receipt = saved_file(self.store, run, "review-gate", "decision")
         fresh = inspect_approval(self.store, run.id, "review-gate")
         decide_approval(self.store, run.id, "review-gate", approved=True, review_id=fresh.review_id)
+        self.assertTrue(previous_receipt.exists())
+        self.assertNotEqual(previous_receipt, saved_file(self.store, run, "review-gate", "decision"))
         self.assertIs(runner.advance(run.id).status, AdvanceStatus.COMPLETED)
         self.adapter.execute.assert_called_once()
 
@@ -219,31 +223,30 @@ class ApprovalTests(unittest.TestCase):
         receipt.parent.mkdir()
         receipt.write_text("existing content", encoding="utf-8")
         review = inspect_approval(self.store, run.id, "review-gate")
-        with self.assertRaisesRegex(ValueError, "already contains different content"):
+        with self.assertRaisesRegex(ValueError, "fresh artifact"):
             decide_approval(self.store, run.id, "review-gate", approved=True, review_id=review.review_id)
         self.assertEqual(receipt.read_text(encoding="utf-8"), "existing content")
         pending = inspect_approval(self.store, run.id, "review-gate").pending_decision
-        self.assertEqual(pending["review_id"], review.review_id)
+        self.assertIsNone(pending)
         self.assertIs(self.store.inspect(run.id).stages["review-gate"].status, StageStatus.PENDING)
 
     def test_interrupted_receipt_publication_reuses_complete_receipts_and_preserves_conflicts(self):
         first, second = "records/decision.json", "records/copy.json"
         run = self.create((first, second))
         review = inspect_approval(self.store, run.id, "review-gate")
-        link = os.link
-
-        def interrupt(source, target):
-            if target == self.root / second:
+        def interrupt(root, relative, content):
+            if relative.name == Path(second).name:
                 raise KeyboardInterrupt
-            link(source, target)
+            publish_new_file(root, relative, content)
 
-        with patch("harness.artifacts.os.link", side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
+        with patch("harness.run_state.publish_new_file", side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
             decide_approval(self.store, run.id, "review-gate", approved=True, review_id=review.review_id)
         store = RunStore(self.root)
         pending = store.inspect(run.id).stages["review-gate"].evidence["pending_approval"]
+        second, first = sorted(pending["artifacts"]["decision"]["files"])
         self.assertEqual((self.root / first).read_bytes(), pending["receipt"].encode())
         self.assertFalse((self.root / second).exists())
-        self.assertEqual(sorted(path.name for path in (self.root / "records").iterdir()), ["decision.json"])
+        self.assertEqual(sorted(path.name for path in (self.root / first).parent.iterdir()), ["decision.json"])
         runner = SequentialOrchestrator(store, self.adapter)
         self.assertIs(runner.advance(run.id).status, AdvanceStatus.WAITING_APPROVAL)
         self.assertEqual(inspect_approval(store, run.id, "review-gate").pending_decision, pending["approval"])
@@ -252,7 +255,7 @@ class ApprovalTests(unittest.TestCase):
 
         conflict = self.root / second
         conflict.write_bytes(b"Other content")
-        with self.assertRaisesRegex(ValueError, "already contains different content"):
+        with self.assertRaisesRegex(ValueError, "differs from its saved evidence"):
             decide_approval(store, run.id, "review-gate", approved=True, review_id=review.review_id)
         self.assertEqual(conflict.read_bytes(), b"Other content")
         self.assertIs(runner.advance(run.id).status, AdvanceStatus.WAITING_APPROVAL)
@@ -269,17 +272,18 @@ class ApprovalTests(unittest.TestCase):
         run = self.create()
         review = inspect_approval(self.store, run.id, "review-gate")
         with closing(sqlite3.connect(self.store.database_path)) as reader:
-            def hold_read_lock(path, content):
-                publish_file(path, content)
+            def hold_read_lock(root, relative, content):
+                publish_new_file(root, relative, content)
                 reader.execute("BEGIN IMMEDIATE")
                 reader.execute("SELECT * FROM history").fetchall()
 
-            with patch("harness.run_state.publish_file", side_effect=hold_read_lock):
+            with patch("harness.run_state.publish_new_file", side_effect=hold_read_lock):
                 with self.assertRaisesRegex(RunStateError, "database is locked"):
                     decide_approval(self.store, run.id, "review-gate", approved=True, review_id=review.review_id)
-        receipt = self.root / "records/decision.json"
-        self.assertTrue(receipt.is_file())
         store = RunStore(self.root)
+        pending_record = store.inspect(run.id).stages["review-gate"].evidence["pending_approval"]
+        [receipt] = pending_record["artifacts"]["decision"]["files"]
+        self.assertTrue((self.root / receipt).is_file())
         pending = inspect_approval(store, run.id, "review-gate").pending_decision
         self.assertIsNotNone(pending)
         runner = SequentialOrchestrator(store, self.adapter)
@@ -297,7 +301,7 @@ class ApprovalTests(unittest.TestCase):
         run = self.create()
         review = inspect_approval(self.store, run.id, "review-gate")
         original = decide_approval(self.store, run.id, "review-gate", approved=True, review_id=review.review_id)
-        with patch("harness.run_state.publish_file", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+        with patch("harness.run_state.publish_new_file", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
             decide_approval(self.store, run.id, "review-gate", approved=True, review_id=review.review_id)
         store = RunStore(self.root)
         saved = store.inspect(run.id).stages["review-gate"]
@@ -344,7 +348,7 @@ class ApprovalTests(unittest.TestCase):
             bindings[name] = {"kind": "revision"}
         source_outputs = ("backend-changes", "frontend-changes", "backend-unit-tests", "frontend-unit-tests")
         for name in source_outputs:
-            bindings[name] = files(f"{name}.txt")
+            bindings[name] = fixture_bindings(sequential)[name]
         (self.root / "records").mkdir()
         for name in ("change-request", "design-system", "test-environment"):
             (self.root / bindings[name]["paths"][0]).write_text(f"Original {name}", encoding="utf-8")
@@ -366,7 +370,9 @@ class ApprovalTests(unittest.TestCase):
             calls.append(name)
             self.assertEqual(request.cwd, self.root)
             if name == "requirements":
-                self.assertEqual(message["original_inputs"]["change-request"], ["records/change-request.json"])
+                [original] = message["original_inputs"]["change-request"]
+                self.assertTrue(original.endswith("/records/change-request.json"))
+                self.assertEqual((request.cwd / original).read_text(), "Original change-request")
             if name == "architecture":
                 [original] = message["original_inputs"]["specifications"]
                 self.assertEqual((request.cwd / original).read_text(encoding="utf-8"), "Original specifications")
@@ -376,11 +382,11 @@ class ApprovalTests(unittest.TestCase):
                 self.assertEqual(message["original_inputs"]["integrated-revision"], integrated)
             if name == "planning":
                 [original] = message["original_inputs"]["design-system"]
-                self.assertEqual(original, bindings["design-system"]["paths"][0])
+                self.assertTrue(original.endswith("/" + bindings["design-system"]["paths"][0]))
                 self.assertEqual((request.cwd / original).read_text(encoding="utf-8"), "Original design-system")
             if name == "code-review":
                 [original] = message["original_inputs"]["code-review-diff"]
-                self.assertEqual(original, bindings["code-review-diff"]["paths"][0])
+                self.assertTrue(original.endswith("/published/" + bindings["code-review-diff"]["paths"][0]))
                 self.assertIn(f"Candidate: {integrated}\n", (request.cwd / original).read_text(encoding="utf-8"))
             if "review_response" in message:
                 artifact = reports[name]
@@ -398,7 +404,7 @@ class ApprovalTests(unittest.TestCase):
             if name == "testing":
                 artifact = reports[name]
                 [contract] = message["json_reports"]
-                self.assertEqual(contract["path"], bindings[artifact]["paths"][0])
+                self.assertTrue(contract["path"].endswith("/staging/" + bindings[artifact]["paths"][0]))
                 self.assertIn("JSON boolean true", instructions)
                 self.assertIn("false if it failed", instructions)
                 attempt = self.store.inspect(run.id).stages[name].attempt_id
@@ -416,6 +422,13 @@ class ApprovalTests(unittest.TestCase):
                 [path] = paths
                 if artifact != reports.get(name):
                     (request.cwd / path).write_text(f"Original {artifact}", encoding="utf-8")
+            if name.endswith("-implementation"):
+                attempt_id = self.store.inspect(run.id).stages[name].attempt_id
+                staging = request.cwd / attempt_directory(run.id, attempt_id) / "staging"
+                for artifact, paths in message["source_tree_outputs"].items():
+                    [path] = paths
+                    self.assertIn(artifact, source_outputs)
+                    (staging / path.removeprefix("/work/source/")).write_text(f"Original {artifact}", encoding="utf-8")
             return ExecutionResult(ExecutionStatus.SUCCESS, 0.1, text="Summary from the fake worker")
 
         self.adapter.execute.side_effect = execute
@@ -429,8 +442,6 @@ class ApprovalTests(unittest.TestCase):
         for item in stages[1:]:
             with self.subTest(stage=item.id):
                 if item.id == "integration":
-                    git("add", *(f"{name}.txt" for name in source_outputs))
-                    git("commit", "-qm", "Integrated fixture")
                     integrated = git("rev-parse", "HEAD")
                     self.assertEqual(git("status", "--porcelain=v1", "--untracked-files=all"), "")
                     ready = store.inspect(run.id)
@@ -457,13 +468,21 @@ class ApprovalTests(unittest.TestCase):
                     reviewed.append(item.id)
                 else:
                     self.assertIs(result.status, AdvanceStatus.COMPLETED, result.diagnostics)
+                    if item.modifies_source:
+                        owned_paths = []
+                        for name in set(item.outputs).intersection(source_outputs):
+                            [path] = bindings[name]["paths"]
+                            (self.root / path).parent.mkdir(parents=True, exist_ok=True)
+                            (self.root / path).write_bytes(saved_file(store, run, item.id, name).read_bytes())
+                            owned_paths.append(path)
+                        git("add", *owned_paths)
+                        git("commit", "-qm", f"Commit verified fixture outputs for {item.id}")
                 self.assertEqual(len(calls) - before, int(item.kind == "agent"))
 
         self.assertEqual(reviewed, [item.id for item in stages if item.kind == "approval"])
         self.assertEqual(calls, [item.id for item in stages if item.kind == "agent"])
-        for artifact in reports.values():
-            [path] = bindings[artifact]["paths"]
-            self.assertIs(json.loads((self.root / path).read_text(encoding="utf-8"))["passed"], True)
+        for producer, artifact in reports.items():
+            self.assertIs(json.loads(saved_file(store, run, producer, artifact).read_text())["passed"], True)
         self.assertIs(runner.advance(run.id).status, AdvanceStatus.RUN_COMPLETE)
         saved = store.inspect(run.id).stages
         self.assertTrue(all(record.status is StageStatus.SUCCEEDED for record in saved.values()))
