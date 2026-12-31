@@ -10,11 +10,14 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from harness.attempt_artifacts import attempt_directory, read_file
+from harness.effect_evidence import Phase
 from harness.planning import Plan
 from harness.execution import ExecutionRequest, ExecutionResult, ExecutionStatus, execution_evidence
 from harness.lifecycle import StageStatus
+from harness.orchestration import AdvanceStatus, SequentialOrchestrator
+from harness.project_state import private_copy, project_lock
 from harness.restricted_worker import RestrictedWorker, WorkspaceCompletion
-from harness.run_state import RunExecution
+from harness.run_state import RunExecution, RunStateError, RunStore
 from harness.trusted_import import source_binding
 from harness.workflow import REVIEW_RESPONSE, SDLC_CONTRACT
 
@@ -183,6 +186,42 @@ def replace_record(store, run_id, stage_id, kind, transform):
         payload = transform(json.loads(raw))
         db.execute("UPDATE history SET payload = ? WHERE run_id = ? AND sequence = ?",
                    (json.dumps(payload), run_id, sequence))
+
+
+def assert_invalid_attempt_history(case, store, run_id, stage_id, record, *, alias, other, adapter, error):
+    """Require project-wide refusal before original SQLite access."""
+    directory = store.database_path.parent
+
+    def state_files():
+        return {p.name: p.read_bytes() if p.is_file() else None for p in directory.iterdir()}
+
+    def journal_rows():
+        with project_lock(directory, create=False) as project:
+            with private_copy(project, project.sources(store.database_path), store.database_path) as db:
+                return db.execute("SELECT * FROM history ORDER BY run_id, sequence").fetchall()
+
+    files, rows = state_files(), [tuple(row) for row in journal_rows()]
+    reopened, through_alias = RunStore(store.project_root), RunStore(alias)
+    attempt = record.attempt_id
+    operation = record.evidence["phases"][Phase.WORKER_COMPLETION]["intent"]["operation"]
+    with patch("harness.run_state.open_sqlite") as original_open:
+        for action in (
+            lambda: reopened.inspect(run_id),
+            lambda: reopened.inspect_retry(run_id),
+            lambda: reopened.resolve_effects(run_id, stage_id, attempt_id=attempt,
+                                             operation_id=operation, operator="fixture"),
+            lambda: reopened.authorize_retry(run_id, stage_id, predecessor=attempt, operator="fixture",
+                                             request_key="new-retry", token="fixture-token"),
+        ):
+            with case.assertRaisesRegex(RunStateError, error):
+                action()
+        for candidate, selected in ((reopened, run_id), (through_alias, other)):
+            blocked = SequentialOrchestrator(candidate, adapter).advance(selected)
+            case.assertIs(blocked.status, AdvanceStatus.BLOCKED)
+            case.assertIn(error, blocked.diagnostics)
+        original_open.assert_not_called()
+    case.assertEqual(state_files(), files)
+    case.assertEqual([tuple(row) for row in journal_rows()], rows)
 
 
 def insert_record(store, run, kind, stage=None, attempt=None, *, iteration=0, **payload):

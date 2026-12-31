@@ -50,15 +50,24 @@ Real-provider qualification still requires an approved live profile,
 enforced provider-specific egress, scoped OpenAI OAuth and DeepSeek
 credentials, equivalent preflight and execution controls, and attributable
 effect verification. Production worker admission and live dispatch remain
-blocked. Stage 3 offline implementation is eligible but has not started.
+blocked. The Stage 3 offline work is tracked below.
 
 ## 3. Technical retry and effect clearance
 
 Depends on 1 and 2. Accept when verified safe technical failures can earn fresh attempts while uncertain effects hold the project. Review the OpenCode eligibility and observation matrix before enabling retry.
 
-- [ ] 3.1 Add versioned phase intents and effect observations around preflight, prompt, worker completion and publication. Test verified pre-call failure, preflight/plugin effects, network failure, malformed reviewer output, invalid adapter object, late timeout, surviving child, partial local effects and uncertain Release delivery. Confirm a CLI exit, flag or arbitrary file cannot clear a domain.
-- [ ] 3.2 Implement same-slot retry authorization with exact duplicate lookup before stale-token checks, compare-and-set for new requests, one eligible successor and one claim. Test conflicting keys, duplicate after progress, competing advances, both retry caps, and stale inputs. Verify no extra spend or dispatch. At authorization and claim, refuse a completed external Release action followed by a local output failure and a terminal partial import without exact restoration. Test hold clearance independently of retry eligibility.
-- [ ] 3.3 Implement attempt-specific resolution and append-only clearance facts for finished attempts. Inject crashes before dispatch, after launch and after completion handoff. Verify stop and exhaustion preserve unknown holds across runs and restarts. Recover no execution by replay.
+**Owner accepted Tasks 3.1–3.3 and Stage 3 overall offline.**
+[Independent follow-up D](review-stage-3-followup-d.md) returned PASS on
+the [Fixes D slice](review-stage-3-fixes-d.md#verified-slice). S3-F1–F7 are
+closed. Stage 3 has 3/3 accepted and the change has 8/18. Stage 4 is technically
+ready, planned and unstarted. Production admission and live dispatch stay closed.
+
+- [x] 3.1 Add versioned phase intents and effect observations around preflight, prompt, worker completion and publication. Test verified pre-call failure, preflight/plugin effects, network failure, malformed reviewer output, invalid adapter object, late timeout, surviving child, partial local effects and uncertain Release delivery. Confirm a CLI exit, flag or arbitrary file cannot clear a domain.
+  - **Independent PASS. Owner accepted offline.** Fixes D joins prompt and publication observations with the bound result when it becomes available. [Task 3.1 report](implementation-task-3-1.md) · [Fixes D](review-stage-3-fixes-d.md#contract-coverage-matrix).
+- [x] 3.2 Implement same-slot retry authorization with exact duplicate lookup before stale-token checks, compare-and-set for new requests, one eligible successor and one claim. Test conflicting keys, duplicate after progress, competing advances, both retry caps, and stale inputs. Verify no extra spend or dispatch. At authorization and claim, refuse a completed external Release action followed by a local output failure and a terminal partial import without exact restoration. Test hold clearance independently of retry eligibility.
+  - **Independent PASS. Owner accepted offline.** Fixes D exercises refusal before retry inspection, authorization, spend and claim on contradictory history. [Task 3.2 report](implementation-task-3-2.md) · [Fixes D](review-stage-3-fixes-d.md#contract-coverage-matrix).
+- [x] 3.3 Implement attempt-specific resolution and append-only clearance facts for finished attempts. Inject crashes before dispatch, after launch and after completion handoff. Verify stop and exhaustion preserve unknown holds across runs and restarts. Recover no execution by replay.
+  - **Independent PASS. Owner accepted offline.** Fixes D exercises refusal before clearance and cross-run start. An interrupted review with missing response evidence keeps its publication hold. [Task 3.3 report](implementation-task-3-3.md) · [Fixes D](review-stage-3-fixes-d.md#contract-coverage-matrix).
 
 ## 4. Verified feedback and read-only eligibility
 

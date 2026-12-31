@@ -10,6 +10,8 @@ from hashlib import sha256
 from pathlib import Path
 from sqlite3 import Row
 
+from . import effect_evidence
+from .effect_evidence import Fact, FailureKind, Phase
 from .attempt_artifacts import canonical_path, input_path, logical_output_path, output_paths, receipt_directory
 from .execution import ExecutionStatus, validate_execution_evidence
 from .plan_authority import PlanAuthority, PlannedStage
@@ -29,9 +31,12 @@ class RecordKind(StrEnum):
     GATE_PASS = "gate_pass"
     GATE_NEGATIVE = "gate_negative"
     DISPATCH = "worker_dispatch"
+    PHASE_INTENT = "phase_intent"
+    EFFECT_OBSERVATION = "effect_observation"
     PUBLICATION = "artifact_publication"
     OUTCOME = "attempt_outcome"
     HOLD = "effect_hold"
+    CLEARANCE = "effect_clearance"
     APPROVAL_PENDING = "approval_pending"
     APPROVAL = "approval_decided"
     APPROVAL_INVALIDATED = "approval_invalidated"
@@ -58,6 +63,26 @@ class StageRecord:
     evidence: dict[str, object]
     resolution: dict[str, object] | None = None
     started_order: int | None = None
+    failure_kind: FailureKind | None = None
+
+
+@dataclass(frozen=True)
+class RetryAuthorization:
+    run_id: str
+    stage_id: str
+    iteration: int
+    predecessor: str
+    sequence: int
+    operator: str
+    request_key: str
+    token: str
+    instructions: str
+
+
+@dataclass(frozen=True)
+class PendingRetry:
+    authorization: RetryAuthorization
+    predecessor: StageRecord
 
 
 @dataclass(frozen=True)
@@ -81,6 +106,9 @@ class RunSnapshot:
     producer_records: dict[str, int]
     complete: bool
     authorized_retries: int
+    retry_authorizations: tuple[RetryAuthorization, ...] = ()
+    pending_retry: PendingRetry | None = None
+    history_version: int = 0
 
     def next_stage(self) -> PlannedStage | None:
         return next((stage for stage in self.plan if self.stages[stage.id].status is not StageStatus.SUCCEEDED), None)
@@ -360,6 +388,42 @@ def _check_prerequisites(run: RunSnapshot, stage: PlannedStage) -> None:
             raise ValueError(f"stage {stage.id!r} lacks current prerequisite {prior.id!r}")
 
 
+def _retry_remaining(run: RunSnapshot, stage: PlannedStage | None) -> tuple[int, int]:
+    used = sum(item.iteration == run.iteration and item.stage_id == stage.id
+               for item in run.retry_authorizations) if stage else 0
+    return (run.policy["technical_per_stage_iteration"] - used,
+            run.policy["technical_per_run"] - run.authorized_retries)
+
+
+def _retry_refusal(run: RunSnapshot, stage: PlannedStage, record: StageRecord, *, reserved: bool = False) -> str | None:
+    if record.failure_kind is not FailureKind.TECHNICAL or record.status not in (
+        StageStatus.FAILED, StageStatus.TIMED_OUT,
+    ):
+        return "not_technical_failure"
+    if stage.kind != "agent" or "execution" not in record.evidence or not effect_evidence.permits_retry(
+        record.evidence.get("phases", {}),
+        controlled_review=stage.output_contract == REVIEW_RESPONSE,
+    ):
+        return "unsafe_effects"
+    minimum = 0 if reserved else 1
+    stage_remaining, run_remaining = _retry_remaining(run, stage)
+    if stage_remaining < minimum:
+        return "stage_allowance_exhausted"
+    if run_remaining < minimum:
+        return "run_allowance_exhausted"
+    return None
+
+
+def _retry_token(run: RunSnapshot, stage: PlannedStage, predecessor: StageRecord, version: int) -> str:
+    return effect_evidence.digest({
+        "action": RecordKind.RETRY, "run_id": run.id, "iteration": run.iteration, "stage_id": stage.id,
+        "predecessor": predecessor.attempt_id, "version": version, "evidence": predecessor.evidence,
+    })
+
+
+_RETRY_BINDINGS = ("inputs", "originals", "links", "checkout", "reused_originals")
+
+
 def _validate_output_bindings(run: RunSnapshot, outputs: dict, starting: dict, *, source: str) -> None:
     for name, item in outputs.items():
         if item["kind"] != run.artifact_mapping[name]["kind"]:
@@ -376,7 +440,7 @@ def _replay(
     by_id = {stage.id: stage for stage in authority.stages}
     approval_uses: set[str] = set()
     used_attempts: set[str] = set()
-    retry_slots: set[tuple[int, str]] = set()
+    retry_requests: dict[tuple[str, str], RetryAuthorization] = {}
     receipt_ids: set[str] = set()
     holds: set[str] = set()
     run = RunSnapshot(run_id, root, authority.stages, authority.skipped, mapping, refs, stages, False,
@@ -386,11 +450,15 @@ def _replay(
     claim = None
     terminal = False
     failure_kind = None
+    sequence = 0
+    awaiting_publication = False
 
     for sequence, row in enumerate(records, 1):
         if row["sequence"] != sequence:
             raise ValueError("non-contiguous execution history")
         kind = RecordKind(row["kind"])
+        if awaiting_publication and kind is not RecordKind.PUBLICATION:
+            raise ValueError("Sealed publication observation requires its matching checkpoint")
         stage_id, attempt_id = row["stage_id"], row["attempt_id"]
         payload = _object(_loads(row["payload"]))
         if row["iteration"] != run.iteration:
@@ -411,6 +479,23 @@ def _replay(
         if stage is None:
             raise ValueError(f"foreign stage in execution history: {stage_id!r}")
         record = stages[stage_id]
+        if kind is RecordKind.CLEARANCE:
+            _shape(payload, "operator", "recorded_at", "proof")
+            if (stage.kind != "agent" or record.attempt_id != attempt_id or attempt_id not in holds
+                    or record.status not in (StageStatus.FAILED, StageStatus.TIMED_OUT, StageStatus.STOPPED)
+                    or "effect_clearance" in record.evidence
+                    or not _nonblank(payload["operator"]) or not _recorded_at(payload["recorded_at"])):
+                raise ValueError("Clearance requires a matching finished attempt with a hold")
+            proof = _shape(payload["proof"], "version", "operation", "verifier", "observations")
+            if type(proof["version"]) is not int or proof != effect_evidence.clearance(
+                attempt_id, record.evidence, proof["operation"],
+            ):
+                raise ValueError("Clearance differs from its verified observations")
+            if effect_evidence.clearance_closes_hold(record.evidence):
+                holds.remove(attempt_id)
+            stages[stage_id] = replace(record, evidence={**record.evidence, "effect_clearance": payload})
+            continue
+
         if kind in (RecordKind.APPROVAL_INVALIDATED, RecordKind.GATE_INVALIDATED):
             approval = kind is RecordKind.APPROVAL_INVALIDATED
             if (attempt_id is not None or record.status is not StageStatus.SUCCEEDED
@@ -432,13 +517,20 @@ def _replay(
                     or record.attempt_id != attempt_id or attempt_id is None or run.next_stage() != stage):
                 raise ValueError("authorization has no eligible predecessor")
             if kind is RecordKind.RETRY:
-                _shape(payload)
-                slot = (run.iteration, stage_id)
-                if (failure_kind != "technical" or record.status not in (StageStatus.FAILED, StageStatus.TIMED_OUT)
-                        or slot in retry_slots or run.authorized_retries >= run.policy["technical_per_run"]):
-                    raise ValueError("illegal retry predecessor or allowance")
-                retry_slots.add(slot)
-                run = replace(run, authorized_retries=len(retry_slots))
+                _shape(payload, "operator", "request_key", "token", "instructions")
+                key = (payload["operator"], payload["request_key"])
+                if (not all(_nonblank(part) for part in key) or key in retry_requests
+                        or not isinstance(payload["instructions"], str)
+                        or payload["token"] != _retry_token(run, stage, record, sequence - 1)):
+                    raise ValueError("invalid or repeated retry request")
+                _check_prerequisites(run, stage)
+                if reason := _retry_refusal(run, stage, record):
+                    raise ValueError(f"illegal retry authorization: {reason}")
+                authorization = RetryAuthorization(run_id, stage_id, run.iteration, attempt_id, sequence, **payload)
+                retry_requests[key] = authorization
+                run = replace(run, authorized_retries=len(retry_requests),
+                              retry_authorizations=tuple(retry_requests.values()),
+                              pending_retry=PendingRetry(authorization, record))
                 target = stage_id
             else:
                 _shape(payload, "target", "child")
@@ -474,6 +566,13 @@ def _replay(
             _check_prerequisites(run, stage)
             _validate_inputs(run, stage, payload)
             _validate_originals(run, stage, payload)
+            if run.pending_retry is not None:
+                predecessor = run.pending_retry.predecessor
+                if reason := _retry_refusal(run, stage, predecessor, reserved=True):
+                    raise ValueError(f"illegal retry claim: {reason}")
+                if any(payload[key] != predecessor.evidence[key] for key in _RETRY_BINDINGS):
+                    raise ValueError("retry claim differs from its predecessor bindings")
+                run = replace(run, pending_retry=None)
             checkout = payload["checkout"]
             if (checkout is None and run.baseline is not None) or (checkout is not None and (
                 not isinstance(checkout, str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", checkout)
@@ -583,6 +682,17 @@ def _replay(
             elif workspace is not None:
                 raise ValueError("controlled review dispatch cannot reserve a workspace capture")
             stages[stage_id] = replace(record, evidence={**evidence, "dispatch": payload})
+
+        elif kind in (RecordKind.PHASE_INTENT, RecordKind.EFFECT_OBSERVATION):
+            if stage.kind != "agent" or "dispatch" not in evidence or attempt_id in holds or "artifact_publication" in evidence:
+                raise ValueError("Phase evidence requires an open dispatched agent attempt")
+            phases = effect_evidence.apply_record(
+                evidence.get("phases", {}), payload, observed=kind is RecordKind.EFFECT_OBSERVATION,
+                binding=(run_id, stage_id, run.iteration, attempt_id), dispatch=evidence["dispatch"],
+            )
+            awaiting_publication = (kind is RecordKind.EFFECT_OBSERVATION
+                                    and payload["terminal_evidence"]["kind"] == Fact.PUBLICATION_SEALED)
+            stages[stage_id] = replace(record, evidence={**evidence, "phases": phases})
         elif kind in (RecordKind.GATE_PASS, RecordKind.GATE_NEGATIVE, RecordKind.PUBLICATION):
             key = kind.value
             if evidence.keys() & {"gate_pass", "gate_negative", "artifact_publication"} or attempt_id in holds:
@@ -610,6 +720,12 @@ def _replay(
                 if payload != publication_manifest(run, stage, attempt_id, evidence, outputs, execution,
                                                    handoff=payload.get("handoff")):
                     raise ValueError("checkpoint differs from the recorded attempt")
+                if kind is RecordKind.PUBLICATION:
+                    phases = evidence.get("phases", {})
+                    if not effect_evidence.links_to(phases, Phase.PUBLICATION, payload):
+                        raise ValueError("Agent publication requires a bound publication observation")
+                    effect_evidence.validate_attempt_result(phases, execution, inputs=evidence["inputs"])
+                    awaiting_publication = False
             stages[stage_id] = replace(record, evidence={**evidence, key: payload})
         elif kind is RecordKind.OUTCOME:
             _shape(payload, "status", "evidence", "resolution", "failure_kind")
@@ -629,6 +745,9 @@ def _replay(
                 if status not in (StageStatus.SUCCEEDED, StageStatus.STOPPED):
                     raise ValueError("interruption resolution conflicts with the attempt outcome")
             failure_kind = payload["failure_kind"]
+            phases = evidence.get("phases", {})
+            if stage.kind == "agent" and status is not StageStatus.STOPPED:
+                effect_evidence.validate_attempt_result(phases, result.get("execution"), inputs=evidence["inputs"])
             if status is StageStatus.SUCCEEDED:
                 if failure_kind is not None or attempt_id in holds or "gate_negative" in evidence:
                     raise ValueError("successful attempt conflicts with its failure or hold")
@@ -650,18 +769,28 @@ def _replay(
                 if ((failure_kind == "product") != ("gate_negative" in evidence)
                         or (failure_kind == "product" and status is not StageStatus.FAILED)):
                     raise ValueError("incompatible product failure outcome")
-                if stage.kind == "agent" and attempt_id not in holds:
-                    raise ValueError("unverified external effects require a project hold")
+                if stage.kind == "agent":
+                    if status is not StageStatus.STOPPED and failure_kind != effect_evidence.failure_kind(phases, result):
+                        raise ValueError("Failure kind differs from its typed phase and execution evidence")
+                    if attempt_id not in holds and (status is StageStatus.STOPPED
+                                                   or not effect_evidence.all_effects_known(phases)):
+                        raise ValueError("unverified external effects require a project hold")
                 if status is StageStatus.STOPPED and (resolution is None or result or failure_kind != "terminal"):
                     raise ValueError("invalid stopped attempt")
                 if status is not StageStatus.STOPPED and evidence.keys() & {"gate_pass", "artifact_publication"}:
                     raise ValueError("attempt outcome conflicts with its positive checkpoint")
                 terminal = True
                 run = replace(run, stopped=status is StageStatus.STOPPED)
-            stages[stage_id] = replace(record, status=status, evidence={**evidence, **result}, resolution=resolution)
+            stages[stage_id] = replace(
+                record, status=status, evidence={**evidence, **result}, resolution=resolution,
+                failure_kind=None if failure_kind is None else FailureKind(failure_kind),
+            )
             open_attempt = None
         else:
             raise ValueError("unexpected history record")
+    if awaiting_publication:
+        raise ValueError("Sealed publication observation requires its matching checkpoint")
     if open_attempt:
         holds.add(open_attempt[1])
-    return replace(run, holds=tuple(sorted(holds)), approval_uses=tuple(sorted(approval_uses)))
+    return replace(run, holds=tuple(sorted(holds)), approval_uses=tuple(sorted(approval_uses)),
+                   history_version=sequence)

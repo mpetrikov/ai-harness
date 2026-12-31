@@ -10,6 +10,7 @@ from pathlib import Path
 from .approval_evidence import ApprovalReview
 from . import attempt_artifacts
 from .artifacts import ArtifactError, ArtifactEvidence
+from .effect_evidence import PhaseJournalError
 from .execution import AdapterTimeoutValidation, ExecutionAdapter, ExecutionRequest, ExecutionStatus, execution_evidence
 from .reviewer import response_template
 from .run_state import (
@@ -216,7 +217,7 @@ class SequentialOrchestrator:
                 if "execution" in evidence:
                     evidence["completion_error"] = str(exc)
                 execution.finish(StageStatus.FAILED, evidence)
-        except RunStateError as exc:
+        except (RunStateError, PhaseJournalError) as exc:
             return AdvanceResult(
                 AdvanceStatus.INTERRUPTED, stage.id, attempt_id, f"Cannot confirm the saved attempt outcome: {exc}"
             )

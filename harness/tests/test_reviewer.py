@@ -12,15 +12,22 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 from uuid import uuid4
 
-from harness.artifacts import capture_files, publish_new_file
+from harness import attempt_artifacts
+from harness.artifacts import ArtifactError, capture_files, publish_new_file
 from harness.checks import SDLC_CHECKS
+from harness.effect_evidence import Fact, Phase, digest, observation, restricted_returns
 from harness.execution import ExecutionResult, ExecutionStatus, execution_evidence
+from harness.opencode import OpenCodeAdapter
 from harness.orchestration import AdvanceStatus, SequentialOrchestrator
+from harness.reviewer import MalformedReviewResponse
 from harness.run_state import RunExecution, RunStateError, RunStore, StageStatus
 from harness.workflow import REVIEW_RESPONSE, REVIEW_STAGES, load_workflow
 
+from .state_fixtures import (
+    assert_invalid_attempt_history, component_run, offline_workers, replace_record, staged_file, tamper,
+)
+from .test_opencode import records, text_event
 from .test_orchestration import files, plan, stage
-from .state_fixtures import component_run, offline_workers, replace_record, staged_file, tamper
 
 
 REVIEWERS = tuple(sorted(REVIEW_STAGES))
@@ -31,7 +38,7 @@ REVISION = {"kind": "revision"}
 @unittest.skipUnless(os.name == "posix", "orchestration requires POSIX project locks")
 class ReviewerPublicationTests(unittest.TestCase):
     def setUp(self):
-        offline_workers(self)
+        offline_workers(self, OpenCodeAdapter)
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.store = RunStore(self.root)
         self.adapter = Mock()
@@ -183,8 +190,12 @@ class ReviewerPublicationTests(unittest.TestCase):
                     run = self.create(name)
                     self.adapter.execute.side_effect = lambda request: self.response(run, name, request, alter=alter)
                     self.assertIs(self.runner.advance(run.id).status, AdvanceStatus.FAILED)
-                    saved = self.store.inspect(run.id)
+                    saved = RunStore(self.root).inspect(run.id)
                     self.assertIn("completion_error", saved.stages[name].evidence)
+                    proof = saved.stages[name].evidence["phases"][Phase.PUBLICATION]["observation"]
+                    self.assertEqual(saved.stages[name].evidence["dispatch"]["acquisition"], "controlled-review")
+                    self.assertEqual(proof["terminal_evidence"]["kind"], Fact.MALFORMED_REVIEW)
+                    self.assertEqual(proof["domains"]["local_staged_source_and_files"], "excluded")
                     self.assertIs(saved.stages["next"].status, StageStatus.PENDING)
                     self.assertFalse(self.output(run, findings).exists())
                     self.assertFalse(self.output(run, result).exists())
@@ -279,9 +290,150 @@ class ReviewerPublicationTests(unittest.TestCase):
                 self.assertNotIn("artifacts", saved.stages[name].evidence)
                 self.assertEqual(self.output(run, f"{name}-findings").read_text(), FINDINGS)
                 self.assertFalse(self.output(run, f"{name}-result").exists())
+                proof = saved.stages[name].evidence["phases"][Phase.PUBLICATION]["observation"]
+                self.assertEqual(proof["terminal_evidence"]["kind"], Fact.PUBLICATION_FAILED)
+                self.assertEqual(proof["domains"]["local_staged_source_and_files"], "unknown")
                 self.assertIs(saved.stages["next"].status, StageStatus.PENDING)
                 self.assertIs(self.runner.advance(run.id).status, AdvanceStatus.INTERRUPTED)
                 self.adapter.execute.assert_called_once()
+
+    def _review_adapter(self, name, change_response=lambda response: None):
+        executable = self.root / ".harness" / "fixture-cli"
+        executable.touch(mode=0o700)
+        calls = []
+
+        def invoke(argv, *, input=None, **kwargs):
+            calls.append(argv[1])
+            if input is None:
+                stdout = f"{name}er (primary)\n".encode()
+            else:
+                response = json.loads(input.split(b"\n\n", 1)[1])["review_response"]
+                response[f"{name}-findings"] = FINDINGS
+                change_response(response)
+                stdout = records(text_event(json.dumps(response)))
+            completed = subprocess.CompletedProcess(argv, 0, stdout, b"")
+            measured = restricted_returns.get()
+            self.assertIsNotNone(measured)
+            measured.append((identity, completed))
+            return completed
+
+        adapter = OpenCodeAdapter(executable, runner=invoke)
+        identity = attempt_artifacts.admitted_worker_identity(adapter)
+        return adapter, calls
+
+    def test_valid_review_cannot_reclassify_partial_publication_as_malformed(self):
+        name = "code-review"
+        run = self.create(name)
+        other = self.store.create(plan(replace(stage("other"), role="fixture-other")), artifact_mapping={}).id
+        alias = Path(self.enterContext(tempfile.TemporaryDirectory())) / "root-alias"
+        alias.symlink_to(self.root, target_is_directory=True)
+        adapter, calls = self._review_adapter(name)
+        runner = SequentialOrchestrator(self.store, adapter)
+
+        def fail_result(root, destination, content):
+            if destination.suffix == ".json":
+                raise ArtifactError("Injected result publication failure")
+            publish_new_file(root, destination, content)
+
+        with patch("harness.stage_evidence.publish_new_file", side_effect=fail_result):
+            outcome = runner.advance(run.id)
+        self.assertIs(outcome.status, AdvanceStatus.FAILED, outcome)
+        reopened = RunStore(self.root)
+        saved = reopened.inspect(run.id)
+        record = saved.stages[name]
+        findings, result = (self.output(run, f"{name}-{suffix}") for suffix in ("findings", "result"))
+        self.assertEqual(findings.read_text(), FINDINGS)
+        self.assertFalse(result.exists())
+        self.assertNotIn("artifacts", record.evidence)
+        self.assertIn("completion_error", record.evidence)
+        self.assertEqual(saved.holds, (outcome.attempt_id,))
+        self.assertEqual(saved.authorized_retries, 0)
+        self.assertEqual(reopened.inspect_retry(run.id).reason, "project_effect_hold")
+
+        phases = record.evidence["phases"]
+        operation = phases[Phase.WORKER_COMPLETION]["intent"]["operation"]
+        publication = phases[Phase.PUBLICATION]
+        intent = publication["intent"]
+        self.assertEqual(publication["observation"]["terminal_evidence"]["kind"], Fact.PUBLICATION_FAILED)
+        update = ("UPDATE history SET payload = ? WHERE run_id = ? AND kind = 'effect_observation' "
+                  "AND json_extract(payload, '$.operation') = ?")
+        with tamper(self.store, "history") as db:
+            forged = observation(intent, Fact.MALFORMED_REVIEW, "runner-v1", None)
+            db.execute(update, (json.dumps(forged), run.id, intent["operation"]))
+        assert_invalid_attempt_history(
+            self, self.store, run.id, name, record, alias=alias, other=other, adapter=adapter,
+            error="conflicts with the malformed review observation",
+        )
+        with tamper(self.store, "history") as db:
+            db.execute(update, (json.dumps(publication["observation"]), run.id, intent["operation"]))
+        cleared = reopened.resolve_effects(run.id, name, attempt_id=outcome.attempt_id,
+                                           operation_id=operation, operator="fixture")
+        self.assertEqual(cleared.holds, saved.holds)
+        self.assertEqual(reopened.inspect_retry(run.id).reason, "project_effect_hold")
+        self.assertEqual(findings.read_text(), FINDINGS)
+        self.assertFalse(result.exists())
+        self.assertEqual(calls, ["agent", "run"])
+
+    def test_malformed_review_uses_the_bound_response_before_write_and_on_replay(self):
+        name = "code-review"
+        for field in ("attempt_id", "revision"):
+            with self.subTest(field=field):
+                self.setUp()
+                run = self.create(name)
+
+                def mismatch(response):
+                    response[f"{name}-result"][field] = "0" * len(response[f"{name}-result"][field])
+
+                adapter, calls = self._review_adapter(name, mismatch)
+                outcome = SequentialOrchestrator(self.store, adapter).advance(run.id)
+                self.assertIs(outcome.status, AdvanceStatus.FAILED, outcome)
+                reopened = RunStore(self.root)
+                saved = reopened.inspect(run.id)
+                self.assertEqual(saved.holds, ())
+                proof = saved.stages[name].evidence["phases"][Phase.PUBLICATION]["observation"]
+                self.assertEqual(proof["terminal_evidence"]["kind"], Fact.MALFORMED_REVIEW)
+                for suffix in ("findings", "result"):
+                    self.assertFalse(self.output(run, f"{name}-{suffix}").exists())
+                self.assertEqual(reopened.inspect_retry(run.id).reason, "eligible")
+                self.assertEqual(calls, ["agent", "run"])
+
+    def test_false_malformed_review_is_rejected_before_observation_is_saved(self):
+        name = "code-review"
+        run = self.create(name)
+        adapter, calls = self._review_adapter(name)
+        with patch("harness.reviewer.publish_review_response",
+                   side_effect=MalformedReviewResponse("Injected parser disagreement")):
+            outcome = SequentialOrchestrator(self.store, adapter).advance(run.id)
+        self.assertIs(outcome.status, AdvanceStatus.INTERRUPTED, outcome)
+        self.assertIn("conflicts with the malformed review observation", outcome.diagnostics)
+        saved = RunStore(self.root).inspect(run.id)
+        evidence = saved.stages[name].evidence
+        self.assertNotIn("observation", evidence["phases"][Phase.PUBLICATION])
+        self.assertEqual(saved.holds, (outcome.attempt_id,))
+        self.assertEqual(calls, ["agent", "run"])
+
+    def test_malformed_review_without_durable_response_cannot_clear_publication_hold(self):
+        name = "code-review"
+        run = self.create(name)
+        adapter, calls = self._review_adapter(name, dict.clear)
+        with patch.object(RunExecution, "finish", side_effect=RunStateError("Outcome write interrupted")):
+            outcome = SequentialOrchestrator(self.store, adapter).advance(run.id)
+        self.assertIs(outcome.status, AdvanceStatus.INTERRUPTED, outcome)
+        reopened = RunStore(self.root)
+        stopped = reopened.resolve_interrupted(run.id, name, attempt_id=outcome.attempt_id, operator="fixture",
+                                               prior_work_stopped=True, stop_run=True)
+        evidence = stopped.stages[name].evidence
+        self.assertNotIn("execution", evidence)
+        phases = evidence["phases"]
+        self.assertEqual(phases[Phase.PUBLICATION]["observation"]["terminal_evidence"]["kind"], Fact.MALFORMED_REVIEW)
+        cleared_worker = reopened.resolve_effects(
+            run.id, name, attempt_id=outcome.attempt_id, operator="fixture",
+            operation_id=phases[Phase.WORKER_COMPLETION]["intent"]["operation"],
+        )
+        self.assertEqual(cleared_worker.holds, stopped.holds)
+        self.assertIn("effect_clearance", cleared_worker.stages[name].evidence)
+        self.assertEqual(reopened.inspect(run.id), cleared_worker)
+        self.assertEqual(calls, ["agent", "run"])
 
     def test_existing_file_created_during_adapter_execution_blocks_both_publications(self):
         name = "code-review"
@@ -476,6 +628,16 @@ class ReviewerPublicationTests(unittest.TestCase):
                         return payload
 
                     replace_record(self.store, run.id, name, "artifact_publication", update)
+                    replacement_seal = update({**seal, "artifacts": {
+                        key: {**value, "files": dict(value["files"])} for key, value in seal["artifacts"].items()
+                    }})
+                    with tamper(self.store, "history") as db:
+                        db.execute(
+                            """UPDATE history SET payload = json_set(payload, '$.terminal_evidence.digest', ?)
+                               WHERE run_id = ? AND stage_id = ? AND kind = 'effect_observation'
+                                   AND json_extract(payload, '$.phase') = 'publication'""",
+                            (digest(replacement_seal), run.id, name),
+                        )
                     return update
 
                 def recover():

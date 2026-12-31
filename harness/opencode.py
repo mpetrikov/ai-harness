@@ -1,5 +1,6 @@
 """Run a single prompt using the qualified OpenCode CLI."""
 
+import errno
 import json
 import math
 import os
@@ -13,6 +14,7 @@ from functools import partial
 from pathlib import Path
 from tempfile import TemporaryFile
 
+from .effect_evidence import Fact, Phase, restricted_returns
 from .execution import ExecutionRequest, ExecutionResult, ExecutionStatus as Status
 
 
@@ -274,15 +276,28 @@ class OpenCodeAdapter:
             raise ValueError(f"The timeout must be greater than 0 and at most {_MAX_TIMEOUT_SECONDS} seconds.")
 
     def execute(self, request: ExecutionRequest) -> ExecutionResult:
+        return self._execute_with_phases(request)
+
+    def _execute_with_phases(
+        self, request: ExecutionRequest, *,
+        begin: Callable[[Phase], None] = lambda phase: None,
+        observe: Callable[[Phase, Fact], None] = lambda phase, fact: None,
+        worker: str | None = None,
+    ) -> ExecutionResult:
         start = self._clock()
-        result = self._execute(request, start)
+        result = self._execute(request, start, begin, observe, worker)
         return replace(result, duration_seconds=self._clock() - start)
 
-    def _execute(self, request: ExecutionRequest, start: float) -> ExecutionResult:
+    def _execute(
+        self, request: ExecutionRequest, start: float, begin: Callable[[Phase], None],
+        observe: Callable[[Phase, Fact], None], worker: str | None,
+    ) -> ExecutionResult:
+        begin(Phase.PREFLIGHT)
         try:
             self.validate_timeout(request.timeout_seconds)
             cwd, prompt = _validate(request)
         except (OSError, OverflowError, RuntimeError, TypeError, ValueError) as exc:
+            observe(Phase.PREFLIGHT, Fact.PRECALL_REJECTED)
             return ExecutionResult(Status.INVALID_REQUEST, 0, diagnostics=str(exc))
 
         env = os.environ.copy()
@@ -290,6 +305,7 @@ class OpenCodeAdapter:
         diagnostics = ""
         preflight_invoked = False
         run_invoked = False
+        preflight_observed = False
 
         def remaining_budget() -> float:
             return request.timeout_seconds - (self._clock() - start)
@@ -304,22 +320,40 @@ class OpenCodeAdapter:
             workspace_identity = cwd.stat()
 
             def invoke(args: list[str], data: bytes | None = None) -> subprocess.CompletedProcess[bytes]:
-                nonlocal preflight_invoked, run_invoked
+                nonlocal preflight_invoked, run_invoked, preflight_observed
+                phase = Phase.PREFLIGHT if data is None else Phase.PROMPT
+                if phase is Phase.PROMPT:
+                    begin(phase)
+                else:
+                    preflight_observed = True
                 argv = [str(executable), *args]
                 remaining = remaining_budget()
                 if remaining <= 0:
+                    observe(phase, Fact.PRECALL_TIMEOUT)
                     raise subprocess.TimeoutExpired(argv, request.timeout_seconds)
                 stdin = {"stdin": subprocess.DEVNULL} if data is None else {"input": data}
                 run_invoked = data is not None
                 preflight_invoked = True
+                measured = []
+                token = restricted_returns.set(measured if worker is not None else None)
                 try:
-                    return self._runner(argv, cwd=cwd, env=env, timeout=remaining, **stdin)
+                    completed = self._runner(argv, cwd=cwd, env=env, timeout=remaining, **stdin)
                 except (subprocess.TimeoutExpired, _ProcessLaunchError, _ProcessError):
+                    observe(phase, Fact.INVOCATION_ERROR)
                     raise
                 except _PROCESS_ERRORS as exc:
+                    observe(phase, Fact.INVOCATION_ERROR)
                     # An injected runner may fail after creating the process. Without
                     # evidence of a launch failure, do not assume the prompt was unsent.
                     raise _ProcessError(str(exc)) from exc
+                finally:
+                    restricted_returns.reset(token)
+                if (len(measured) == 1 and measured[0][0] == worker
+                        and measured[0][1] is completed and completed.args == argv):
+                    observe(phase, Fact.RESTRICTED_RETURN)
+                else:
+                    observe(phase, Fact.CLI_RETURN)
+                return completed
 
             listing = invoke(["agent", "list"])
             diagnostics = _decode(listing.stderr)
@@ -379,6 +413,10 @@ class OpenCodeAdapter:
                 ),
             )
         except (OSError, RuntimeError, ValueError) as exc:
+            if not preflight_observed:
+                fact = (Fact.PRECALL_TEMPORARY_FAILURE if isinstance(exc, OSError)
+                        and exc.errno in {errno.EAGAIN, errno.EINTR, errno.ENOMEM} else Fact.PRECALL_REJECTED)
+                observe(Phase.PREFLIGHT, fact)
             return ExecutionResult(Status.LAUNCH_FAILURE, 0, diagnostics=_diagnostics(str(exc), diagnostics))
 
         return _normalize(completed.stdout, completed.stderr, completed.returncode, request.role, diagnostics, timed_out=timed_out)

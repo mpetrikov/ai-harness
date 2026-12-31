@@ -17,6 +17,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path, PurePosixPath
 
+from .effect_evidence import restricted_returns
 from . import artifacts
 from . import worker_supervisor as supervisor
 
@@ -314,7 +315,11 @@ class RestrictedWorker:
             if self._unknown:
                 raise ContainmentUnknown("A previous invocation has unknown process state")
             self._completed_handoff = None
-            return self._run(argv, input, timeout, deadline)
+            result = self._run(argv, input, timeout, deadline)
+            measured = restricted_returns.get()
+            if measured is not None:
+                measured.append((self._expected_profile, result))
+            return result
         except ContainmentUnknown:
             self._unknown = True
             raise

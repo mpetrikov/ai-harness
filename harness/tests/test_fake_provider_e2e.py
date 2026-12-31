@@ -13,19 +13,22 @@ import unittest
 import uuid
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from harness.artifacts import ArtifactError
+from harness.artifacts import ArtifactError, publish_new_file
 from harness.attempt_artifacts import attempt_directory
+from harness.effect_evidence import Fact, FailureKind, Phase, digest, observation
 from harness.execution import ExecutionRequest, ExecutionStatus, execution_evidence
 from harness.opencode import OpenCodeAdapter
 from harness.orchestration import AdvanceStatus, SequentialOrchestrator
+from harness.project_state import private_copy, project_lock
 from harness.restricted_worker import (
     BWRAP, FAKE_PROVIDER_PORT, KERNEL, RestrictedWorker, opencode_offline_profile, trusted_input_identity,
 )
 from harness.run_state import RunStateError, RunStore, StageStatus
 from harness.worker_supervisor import cgroup_empty, unit_cgroup
 
+from .state_fixtures import assert_invalid_attempt_history, tamper
 from .test_orchestration import files, plan, stage
 from .test_restricted_worker import OPEN, _wait, python_fixture_libraries
 
@@ -303,6 +306,265 @@ class FakeProviderE2ETest(unittest.TestCase):
         for paths in record.evidence["destinations"].values():
             self.assertTrue(all(not (store.project_root / path).exists() for path in paths))
 
+    def test_restricted_preflight_finality_survives_budget_expiry_before_prompt(self):
+        for clock, has_prompt_intent in (([0, 1, 18, 19], False), ([0, 1, 2, 18, 19], True)):
+            with self.subTest(has_prompt_intent=has_prompt_intent):
+                self.assert_verified_preflight_retry(clock, has_prompt_intent)
+
+    def assert_verified_preflight_retry(self, clock, has_prompt_intent):
+        store, run = self.create_run()
+        with store.execution(run) as execution:
+            attempt, adapter, _, units, calls = self.begin(execution)
+            adapter._clock = Mock(side_effect=clock)
+            result = self.dispatch(execution, attempt, adapter)
+            self.assertIs(result.status, ExecutionStatus.TIMEOUT)
+            execution.finish(StageStatus.TIMED_OUT, {"execution": execution_evidence(result)})
+        self.assertEqual([phase for phase, *_ in calls], ["agent"])
+        self.assertTrue(all(cgroup_empty(unit) for unit in units))
+        saved = RunStore(store.project_root).inspect(run)
+        self.assertEqual(saved.holds, ())
+        record = saved.stages["author"]
+        self.assertIs(record.failure_kind, FailureKind.TECHNICAL)
+        phases = record.evidence["phases"]
+        facts = {Phase.PREFLIGHT: Fact.RESTRICTED_RETURN, Phase.WORKER_COMPLETION: Fact.CLOSED_PREFLIGHT}
+        if has_prompt_intent:
+            facts[Phase.PROMPT] = Fact.PRECALL_TIMEOUT
+        self.assertEqual(phases.keys(), facts.keys())
+        for phase, fact in facts.items():
+            proof = phases[phase]["observation"]
+            self.assertEqual(proof["terminal_evidence"]["kind"], fact)
+            self.assertNotIn("unknown", proof["domains"].values())
+        self.assertNotIn("artifact_publication", record.evidence)
+        eligible = store.inspect_retry(run)
+        self.assertEqual(eligible.reason, "eligible")
+        request = {"predecessor": attempt, "operator": "offline-fixture",
+                   "request_key": "retry-after-preflight", "token": eligible.token}
+        receipt = store.authorize_retry(run, "author", **request)
+        self.assertEqual([phase for phase, *_ in calls], ["agent"])
+        with RunStore(store.project_root).execution(run) as execution:
+            successor = execution.start("author")
+            with self.assertRaisesRegex(RunStateError, "already started"):
+                execution.start("author")
+        self.assertNotEqual(successor, attempt)
+        reloaded = store.inspect(run)
+        self.assertEqual(reloaded.holds, (successor,))
+        self.assertEqual(reloaded.retry_authorizations, (receipt,))
+        self.assertEqual(reloaded.authorized_retries, 1)
+        self.assertEqual(reloaded.stages["author"].attempt_id, successor)
+        self.assertEqual(reloaded.stages["author"].evidence["inputs"], record.evidence["inputs"])
+        self.assertEqual(store.authorize_retry(run, "author", **request), receipt)
+        self.assertIs(SequentialOrchestrator(store, adapter).advance(run).status, AdvanceStatus.INTERRUPTED)
+        with project_lock(store.database_path.parent, create=False) as project:
+            with private_copy(project, project.sources(store.database_path), store.database_path) as db:
+                rows = db.execute("SELECT attempt_id, kind FROM history WHERE run_id = ? AND "
+                                  "kind IN ('attempt_started', 'attempt_outcome') ORDER BY sequence", (run,))
+                self.assertEqual([tuple(row) for row in rows], [
+                    (attempt, "attempt_started"), (attempt, "attempt_outcome"), (successor, "attempt_started"),
+                ])
+        self.assertEqual([phase for phase, *_ in calls], ["agent"])
+
+    def test_closed_attempt_reconciles_verified_invocations_without_replaying_handoff(self):
+        store, run = self.create_run()
+        with store.execution(run) as execution:
+            attempt, adapter, worker, units, calls = self.begin(execution)
+            self.assertIs(self.dispatch(execution, attempt, adapter).status, SUCCESS)
+            self.assertIsNotNone(worker.completed_handoff)
+            # Lose the in-memory completion after the restricted processes
+            # returned and before any publication intent or checkpoint.
+        reopened = RunStore(store.project_root)
+        self.assert_inactive(reopened, run, attempt, StageStatus.IN_PROGRESS)
+        with self.assertRaisesRegex(RunStateError, "verified completion"):
+            reopened.resolve_interrupted(run, "author", attempt_id=attempt, operator="fixture",
+                                         prior_work_stopped=True)
+        closed = reopened.resolve_interrupted(run, "author", attempt_id=attempt, operator="fixture",
+                                              prior_work_stopped=True, stop_run=True)
+        phases = closed.stages["author"].evidence["phases"]
+        operation = phases[Phase.WORKER_COMPLETION]["intent"]["operation"]
+        with self.assertRaisesRegex(RunStateError, "operation differs"):
+            reopened.resolve_effects(run, "author", attempt_id=attempt,
+                                     operation_id=phases[Phase.PROMPT]["intent"]["operation"], operator="fixture")
+        cleared = reopened.resolve_effects(
+            run, "author", attempt_id=attempt, operation_id=operation, operator="fixture",
+        )
+        self.assertEqual(cleared.holds, ())
+        self.assertTrue(cleared.stopped)
+        self.assertEqual(cleared.stages["author"].evidence["phases"], phases)
+        self.assertNotIn("artifacts", cleared.stages["author"].evidence)
+        self.assertEqual(reopened.inspect_retry(run).reason, "no_failed_predecessor")
+        self.assertEqual([phase for phase, *_ in calls], ["agent", "run"])
+        self.assertTrue(all(cgroup_empty(unit) for unit in units))
+        self.assertEqual(reopened.inspect(run), cleared)
+
+    def test_prompt_pre_call_timeout_cannot_reclassify_post_launch_result(self):
+        for variant in ("rejection", "text only", "session only", "both"):
+            with self.subTest(variant=variant):
+                self.assert_inconsistent_predecessor_refused(variant)
+
+    def test_restricted_prompt_return_cannot_reclassify_invocation_timeout(self):
+        self.assert_inconsistent_predecessor_refused("return")
+
+    def test_late_restricted_prompt_return_keeps_exit_code_and_can_clear_worker_hold(self):
+        store, run = self.create_run()
+        with store.execution(run) as execution:
+            attempt, adapter, _, _, calls = self.begin(execution)
+            adapter._clock = iter([0, 1, 2, 3, 18, 19]).__next__
+            result = self.dispatch(execution, attempt, adapter)
+            self.assertIs(result.status, ExecutionStatus.TIMEOUT)
+            self.assertEqual(result.exit_code, 0)
+            self.assertTrue(result.text)
+            self.assertIsNotNone(result.session_id)
+            execution.finish(StageStatus.TIMED_OUT, {"execution": execution_evidence(result)})
+        reopened = RunStore(store.project_root)
+        timed_out = reopened.inspect(run)
+        record = timed_out.stages["author"]
+        phases = record.evidence["phases"]
+        self.assertEqual(phases[Phase.PROMPT]["observation"]["terminal_evidence"]["kind"], Fact.RESTRICTED_RETURN)
+        self.assertEqual(timed_out.holds, (attempt,))
+        cleared = reopened.resolve_effects(run, "author", attempt_id=attempt, operator="fixture",
+                                           operation_id=phases[Phase.WORKER_COMPLETION]["intent"]["operation"])
+        self.assertEqual(cleared.holds, ())
+        self.assertIs(cleared.stages["author"].status, StageStatus.TIMED_OUT)
+        self.assertEqual(cleared.stages["author"].evidence["execution"], record.evidence["execution"])
+        self.assertEqual(reopened.inspect_retry(run).reason, "unsafe_effects")
+        self.assertEqual([phase for phase, *_ in calls], ["agent", "run"])
+
+    def assert_inconsistent_predecessor_refused(self, variant):
+        store, run = self.create_run()
+        other = store.create(plan(stage("other")), artifact_mapping={}).id
+        alias = self.root / f"{store.project_root.name}-alias"
+        alias.symlink_to(store.project_root, target_is_directory=True)
+        with store.execution(run) as execution:
+            rejected = variant == "rejection"
+            attempt, adapter, _, _, calls = self.begin(execution, scenario="reject" if rejected else "success")
+            if not rejected:
+                invoke = adapter._runner
+
+                def timeout_after_launch(argv, **kwargs):
+                    completed = invoke(argv, **kwargs)
+                    if argv[1] == "agent":
+                        return completed
+                    events = [json.loads(line) for line in completed.stdout.splitlines() if line.strip()]
+                    for event in events:
+                        if variant == "text only":
+                            event.pop("sessionID", None)
+                        elif variant == "session only" and event["type"] == "text":
+                            event["part"]["text"] = ""
+                    stdout = "\n".join(json.dumps(event) for event in events).encode()
+                    raise subprocess.TimeoutExpired(argv, 18, output=stdout, stderr=completed.stderr)
+
+                adapter._runner = timeout_after_launch
+            result = self.dispatch(execution, attempt, adapter)
+            if rejected:
+                self.assertIs(result.status, ExecutionStatus.EXECUTION_FAILURE)
+                self.assertEqual(result.exit_code, 1)
+            else:
+                self.assertIs(result.status, ExecutionStatus.TIMEOUT)
+                self.assertIsNone(result.exit_code)
+                self.assertEqual(bool(result.text), variant != "session only")
+                self.assertEqual(result.session_id is not None, variant != "text only")
+            saved = execution_evidence(result)
+            partial, = execution.output_paths["report"]
+            partial.parent.mkdir(parents=True, exist_ok=True)
+            partial.write_bytes(b"partial staged report")
+            execution.finish(StageStatus.FAILED if rejected else StageStatus.TIMED_OUT, {"execution": saved})
+        reopened = RunStore(store.project_root)
+        admitted = reopened.inspect(run)
+        evidence = admitted.stages["author"].evidence
+        phases = evidence["phases"]
+        self.assertNotIn("artifacts", evidence)
+        self.assertEqual(admitted.holds, (attempt,))
+        self.assertEqual(admitted.authorized_retries, 0)
+        self.assertEqual(phases[Phase.PROMPT]["observation"]["terminal_evidence"]["kind"],
+                         Fact.RESTRICTED_RETURN if rejected else Fact.INVOCATION_ERROR)
+        self.assertEqual(reopened.inspect_retry(run).reason, "project_effect_hold")
+        if variant == "return":
+            operation = phases[Phase.WORKER_COMPLETION]["intent"]["operation"]
+            with self.assertRaisesRegex(RunStateError, "Invocation effects remain unverified"):
+                reopened.resolve_effects(run, "author", attempt_id=attempt, operation_id=operation, operator="fixture")
+            updates = ((Phase.PROMPT, Fact.RESTRICTED_RETURN, evidence["dispatch"]["worker"], None),)
+            error = "conflicts with the prompt phase observation"
+        else:
+            updates = (
+                (Phase.PROMPT, Fact.PRECALL_TIMEOUT, "runner-v1", None),
+                (Phase.WORKER_COMPLETION, Fact.CLOSED_PREFLIGHT, "runner-v1", digest(saved)),
+            )
+            error = "conflicts with the pre-call phase observation"
+        with tamper(store, "history") as db:
+            for phase, fact, verifier, link in updates:
+                intent = phases[phase]["intent"]
+                db.execute("UPDATE history SET payload = ? WHERE run_id = ? AND kind = 'effect_observation' "
+                           "AND json_extract(payload, '$.operation') = ?",
+                           (json.dumps(observation(intent, fact, verifier, link)), run, intent["operation"]))
+        assert_invalid_attempt_history(self, store, run, "author", admitted.stages["author"],
+                                       alias=alias, other=other, adapter=adapter, error=error)
+        self.assertEqual(partial.read_bytes(), b"partial staged report")
+        self.assertTrue(all(not (store.project_root / name).exists() for name in OUTPUTS))
+        self.assertEqual([phase for phase, *_ in calls], ["agent", "run"])
+
+    def test_worker_clearance_preserves_partial_publication_and_project_hold(self):
+        store, run = self.create_run()
+        other = store.create(plan(stage("other")), artifact_mapping={}).id
+        with store.execution(run) as execution:
+            attempt, adapter, worker, _, calls = self.begin(execution)
+            result = self.dispatch(execution, attempt, adapter)
+            self.assertIs(result.status, SUCCESS)
+            self.allow_fixture_seal(run, attempt, result)
+            report, = execution.output_paths["report"]
+
+            def fail_second(root, path, content):
+                if root / path != report:
+                    raise OSError("Fixture publication interrupted")
+                publish_new_file(root, path, content)
+
+            with (patch("harness.trusted_import.publish_new_file", side_effect=fail_second),
+                  self.assertRaisesRegex(OSError, "publication interrupted")):
+                execution._seal_agent(worker)
+        reopened = RunStore(store.project_root)
+        stopped = reopened.resolve_interrupted(run, "author", attempt_id=attempt, operator="fixture",
+                                               prior_work_stopped=True, stop_run=True)
+        record = stopped.stages["author"]
+        operation = record.evidence["phases"][Phase.WORKER_COMPLETION]["intent"]["operation"]
+        publication = record.evidence["phases"][Phase.PUBLICATION]
+        intent = publication["intent"]
+        alias = self.root / "partial-alias"
+        alias.symlink_to(store.project_root, target_is_directory=True)
+        through_alias = RunStore(alias)
+        update = ("UPDATE history SET payload = ? WHERE run_id = ? AND kind = 'effect_observation' "
+                  "AND json_extract(payload, '$.operation') = ?")
+        partial_bytes = report.read_bytes()
+        for fact, seal_digest, error in (
+            (Fact.PUBLICATION_SEALED, "0" * 64, "requires its matching checkpoint"),
+            (Fact.MALFORMED_REVIEW, None, "Malformed review requires controlled review acquisition"),
+        ):
+            with self.subTest(fact=fact):
+                with tamper(store, "history") as db:
+                    forged = observation(intent, fact, "runner-v1", seal_digest)
+                    db.execute(update, (json.dumps(forged), run, intent["operation"]))
+                before = store.database_path.read_bytes()
+                with self.assertRaisesRegex(RunStateError, error):
+                    through_alias.inspect(run)
+                with self.assertRaisesRegex(RunStateError, error):
+                    reopened.resolve_effects(run, "author", attempt_id=attempt, operation_id=operation, operator="fixture")
+                blocked = SequentialOrchestrator(through_alias, adapter).advance(other)
+                self.assertIs(blocked.status, AdvanceStatus.BLOCKED)
+                self.assertIn(error, blocked.diagnostics)
+                self.assertEqual(store.database_path.read_bytes(), before)
+                self.assertEqual(report.read_bytes(), partial_bytes)
+                self.assertEqual([phase for phase, *_ in calls], ["agent", "run"])
+        with tamper(store, "history") as db:
+            db.execute(update, (json.dumps(publication["observation"]), run, intent["operation"]))
+        reconciled = reopened.resolve_effects(
+            run, "author", attempt_id=attempt, operation_id=operation, operator="fixture",
+        )
+        self.assertEqual(reconciled.holds, (attempt,))
+        self.assertIn("effect_clearance", reconciled.stages["author"].evidence)
+        self.assertNotIn("artifacts", reconciled.stages["author"].evidence)
+        self.assertEqual(report.read_text(), OUTPUTS["report"])
+        self.assertEqual(reopened.inspect_retry(run).reason, "project_effect_hold")
+        self.assertIs(SequentialOrchestrator(reopened, adapter).advance(run).status, AdvanceStatus.INTERRUPTED)
+        self.assertIs(SequentialOrchestrator(through_alias, adapter).advance(other).status, AdvanceStatus.INTERRUPTED)
+        self.assertEqual([phase for phase, *_ in calls], ["agent", "run"])
+
     def test_provider_failures_and_native_worker_crash_keep_effect_holds(self):
         for scenario, expected in (("unavailable", ExecutionStatus.TIMEOUT),
                                    ("reject", ExecutionStatus.EXECUTION_FAILURE),
@@ -398,6 +660,12 @@ class FakeProviderE2ETest(unittest.TestCase):
             self.assertTrue(all(cgroup_empty(unit) for unit in units))
             execution.finish(StageStatus.FAILED, {"execution": execution_evidence(result)})
         self.assert_inactive(store, run, attempt, StageStatus.FAILED)
+        reopened = RunStore(store.project_root)
+        phases = reopened.inspect(run).stages["author"].evidence["phases"]
+        operation = phases[Phase.WORKER_COMPLETION]["intent"]["operation"]
+        with self.assertRaisesRegex(RunStateError, "Invocation effects remain unverified"):
+            reopened.resolve_effects(run, "author", attempt_id=attempt, operation_id=operation, operator="fixture")
+        self.assertEqual(reopened.inspect_retry(run).reason, "project_effect_hold")
 
     def test_unknown_termination_refuses_import_and_success_recovery(self):
         store, run = self.create_run()

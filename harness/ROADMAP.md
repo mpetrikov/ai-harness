@@ -106,9 +106,11 @@ and the original artifact index. Integration owns the authoritative diff.
 [planning delta](../openspec/changes/add-supervised-retries-and-feedback-loops/specs/workflow-planning/spec.md), and
 [task tracker](../openspec/changes/add-supervised-retries-and-feedback-loops/tasks.md).
 
-**5 of 18 tasks accepted.** Stage 2 tasks 2.1 (offline qualification), 2.2
-and 2.3 passed independent acceptance. Stage 3 has not started.
-Counts below reflect independently accepted tasks.
+**8 of 18 tasks accepted.** Stage 2 tasks 2.1 (offline qualification), 2.2
+and 2.3 passed independent acceptance. The [independent Stage 3 follow-up D](../openspec/changes/add-supervised-retries-and-feedback-loops/review-stage-3-followup-d.md)
+returned **PASS offline** for Tasks 3.1–3.3 and Stage 3 overall. S3-F1–F7
+are closed. The owner accepted Tasks 3.1–3.3 and Stage 3 overall offline
+on the independent PASS.
 
 - **Planned** means work has yet to start. **In progress** means work has started.
 - **Implemented** means the implementation has been delivered.
@@ -120,8 +122,8 @@ Counts below reflect independently accepted tasks.
 |---|---|---:|---|---|
 | [1. Plan admission and current state](../openspec/changes/add-supervised-retries-and-feedback-loops/tasks.md#1-plan-admission-and-current-state) | Validate plans and derive authority from the canonical SQLite state and ordered history. | 2/2 | Accepted | Independent follow-up accepted 1.1 and 1.2 and confirmed the WAL checkpoint. [Stage 1 follow-up](../openspec/changes/add-supervised-retries-and-feedback-loops/review-stage-1-followup.md) |
 | [2. Worker boundary and trusted production](../openspec/changes/add-supervised-retries-and-feedback-loops/tasks.md#2-worker-boundary-and-trusted-production) | Isolate workers, preserve verified originals and activate only complete attributable outputs. | 3/3 | Accepted offline. N1, F6 and R3 resolved. | Production admission requires real-provider qualification and approvals. [Independent Block D follow-up](../openspec/changes/add-supervised-retries-and-feedback-loops/review-stage-2-block-d-followup.md) · [Session handoff](../openspec/changes/add-supervised-retries-and-feedback-loops/handoff.md) |
-| [3. Technical retry and effect clearance](../openspec/changes/add-supervised-retries-and-feedback-loops/tasks.md#3-technical-retry-and-effect-clearance) | Verify effect observations, authorize bounded safe retries and resolve holds without replay. | 0/3 | Planned (eligible offline). | Requires Stages 1 and 2, now accepted offline. Next operation: Task 3.1. |
-| [4. Verified feedback and read-only eligibility](../openspec/changes/add-supervised-retries-and-feedback-loops/tasks.md#4-verified-feedback-and-read-only-eligibility) | Derive typed gate verdicts from complete reports and expose verified feedback and route eligibility. | 0/2 | Planned | Requires Stages 1 and 2, now accepted offline. Task 3.1 is the next planned operation. |
+| [3. Technical retry and effect clearance](../openspec/changes/add-supervised-retries-and-feedback-loops/tasks.md#3-technical-retry-and-effect-clearance) | Verify effect observations, authorize bounded safe retries and resolve holds without replay. | 3/3 | Owner accepted offline | Independent PASS for Tasks 3.1–3.3 and Stage 3 overall. [Follow-up D](../openspec/changes/add-supervised-retries-and-feedback-loops/review-stage-3-followup-d.md) |
+| [4. Verified feedback and read-only eligibility](../openspec/changes/add-supervised-retries-and-feedback-loops/tasks.md#4-verified-feedback-and-read-only-eligibility) | Derive typed gate verdicts from complete reports and expose verified feedback and route eligibility. | 0/2 | Planned | Requires Stages 1 and 2, now accepted offline. |
 | [5. Atomic remediation and candidate verification](../openspec/changes/add-supervised-retries-and-feedback-loops/tasks.md#5-atomic-remediation-and-candidate-verification) | Authorize remediation atomically, enforce source ownership and require fresh candidate evidence through Release Approval. | 0/3 | Blocked | Requires Stages 3 and 4. Mutation stays gated until the candidate and ownership checks are in place. |
 | [6. Operator CLI and guide](../openspec/changes/add-supervised-retries-and-feedback-loops/tasks.md#6-operator-cli-and-guide) | Expose validated inspection, authorization and resolution through ordinary operator interfaces. | 0/2 | Blocked | Requires Stages 1–5. |
 | [7. Offline integration and independent verification](../openspec/changes/add-supervised-retries-and-feedback-loops/tasks.md#7-offline-integration-and-independent-verification) | Exercise the complete supervised lifecycle with disposable fixtures and submit the evidence for independent review. | 0/3 | Blocked | Requires Stages 1–6 and independent verification of the resulting lifecycle before live E2E. |
@@ -326,12 +328,43 @@ for the milestones carried forward to the future product repository.
 
 ## Current review checkpoint
 
-The independent Block D follow-up accepted Stage 2 offline. The next
-operation is [Task 3.1](../openspec/changes/add-supervised-retries-and-feedback-loops/tasks.md#3-technical-retry-and-effect-clearance),
-versioned phase intents and effect observations. Stage 3 has not started.
-The separate real-provider qualification and authorization gates remain open;
-production admission and live dispatch stay closed.
-See the [session handoff](../openspec/changes/add-supervised-retries-and-feedback-loops/handoff.md).
+The independent Block D follow-up accepted Stage 2 offline.
+The [Stage 3 review](../openspec/changes/add-supervised-retries-and-feedback-loops/review-stage-3.md)
+recorded 123 passing targeted tests and three blocking findings. The
+[fix report](../openspec/changes/add-supervised-retries-and-feedback-loops/review-stage-3-fixes.md)
+records the corrected outcome, retry and publication checks with regressions.
+All 257 full offline tests passed with zero skips in the fix report.
+The [independent follow-up](../openspec/changes/add-supervised-retries-and-feedback-loops/review-stage-3-followup.md)
+passed 45 targeted tests without skips. Separate probes found incorrect
+hold clearance for a workspace publication and inconsistent worker
+completion after a launch failure. The [second fix report](../openspec/changes/add-supervised-retries-and-feedback-loops/review-stage-3-fixes-b.md)
+records the fixes, eight targeted tests and 259 full offline tests passing
+with zero skips. The [targeted follow-up B](../openspec/changes/add-supervised-retries-and-feedback-loops/review-stage-3-followup-b.md)
+passed 40 targeted tests without skips. A separate probe showed that a
+timeout with prompt response data can be accepted as a pre-call timeout,
+allowing hold clearance and a new retry start. The
+[validation architecture analysis](../openspec/changes/add-supervised-retries-and-feedback-loops/stage-3-validation-architecture-analysis.md)
+traces this to an incomplete compatibility check between invocation facts
+and the typed result. [Fixes C](../openspec/changes/add-supervised-retries-and-feedback-loops/review-stage-3-fixes-c.md)
+implements shared attempt validation within Revision 4 and records the
+offline checks. The [final independent review](../openspec/changes/add-supervised-retries-and-feedback-loops/review-stage-3-final.md)
+confirmed closure of S3-F2 and passed 66 targeted tests without skips.
+Additional SQLite probes showed that an incompatible prompt return
+allowed clearance and another run to start (S3-F6). A valid response
+recorded as malformed after partial publication allowed clearance and
+a retry claim (S3-F7). [Fixes D](../openspec/changes/add-supervised-retries-and-feedback-loops/review-stage-3-fixes-d.md)
+records both corrections, the coverage matrix and 271 full offline tests
+passing with zero skips. [Independent follow-up D](../openspec/changes/add-supervised-retries-and-feedback-loops/review-stage-3-followup-d.md)
+matched the fingerprint and passed 81 targeted tests without skips. The
+review closed S3-F6 and S3-F7, confirmed S3-F1–F5 and found Stage 4
+technically ready. The owner accepted Tasks 3.1–3.3 and Stage 3 overall
+offline on the reviewed slice. Stage 4 remains
+planned and unstarted. Production admission and
+live dispatch stay closed pending provider qualification and approval. See the
+[Task 3.1 report](../openspec/changes/add-supervised-retries-and-feedback-loops/implementation-task-3-1.md),
+[Task 3.2 report](../openspec/changes/add-supervised-retries-and-feedback-loops/implementation-task-3-2.md),
+[Task 3.3 report](../openspec/changes/add-supervised-retries-and-feedback-loops/implementation-task-3-3.md)
+and [session handoff](../openspec/changes/add-supervised-retries-and-feedback-loops/handoff.md).
 
 ## Maintaining this roadmap
 

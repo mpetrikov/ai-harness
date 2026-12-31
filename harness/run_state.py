@@ -9,14 +9,16 @@ from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from hashlib import sha256
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 from uuid import uuid4
 
-from . import attempt_artifacts
+from . import attempt_artifacts, effect_evidence
+from .effect_evidence import Fact, FailureKind, Phase, PhaseJournalError
 from .artifacts import ArtifactError, ArtifactEvidence, GitRevisions, publish_new_file, require_untracked_artifact_storage
 from .execution import ExecutionRequest, ExecutionStatus, execution_evidence
 from .lifecycle import (
-    RecordKind, RunSnapshot, StageStatus,
+    RecordKind, RetryAuthorization, RunSnapshot, StageRecord, StageStatus,
+    _check_prerequisites, _retry_refusal, _retry_remaining, _retry_token,
     _dumps, _gate_pass, _input_links, _loads, _nonblank, _object, _replay, _strings,
     _validate_artifact_records, _validate_outcome, agent_acquisition, publication_manifest,
 )
@@ -30,7 +32,7 @@ if TYPE_CHECKING:
     from .approval_evidence import ApprovalReview
     from .restricted_worker import RestrictedWorker
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 6
 _LOCKED_CONNECTIONS: ContextVar[tuple[tuple[Path, sqlite3.Connection], ...]] = ContextVar(
     "harness_locked_connections", default=(),
 )
@@ -295,6 +297,88 @@ def _verified_transition(db: sqlite3.Connection, run: RunSnapshot, *, complete: 
     return current
 
 
+@dataclass(frozen=True)
+class RetryEligibility:
+    run_id: str
+    stage_id: str | None
+    iteration: int
+    predecessor: str | None
+    stage_remaining: int
+    run_remaining: int
+    holds: tuple[str, ...]
+    reason: str
+    token: str | None = None
+    detail: str = ""
+
+
+class RetryRefused(RunStateError):
+    def __init__(self, reason: str, detail: str = ""):
+        self.reason = reason
+        super().__init__(f"{reason}: {detail}" if detail else reason)
+
+
+def _project_holds(db: sqlite3.Connection, root: Path) -> dict[str, str]:
+    return {
+        attempt: row["id"] for row in db.execute("SELECT * FROM runs") for attempt in _snapshot(db, root, row).holds
+    }
+
+
+def _reused_originals(run: RunSnapshot, stage: PlannedStage) -> dict:
+    return {
+        name: {raw: sha256(attempt_artifacts.read_file(run.project_root, raw)).hexdigest()
+               for raw in run.artifact_mapping[name]["paths"]}
+        for name in stage.outputs if run.artifact_mapping[name].get("reuse_original")
+    }
+
+
+def _verify_retry_bindings(
+    run: RunSnapshot, stage: PlannedStage, predecessor: StageRecord,
+) -> dict[str, ArtifactEvidence]:
+    from .stage_evidence import resolve_inputs, verify_original_index
+
+    _check_prerequisites(run, stage)
+    saved = predecessor.evidence
+    git = GitRevisions(run.project_root)
+    checkout = git.head(clean=stage.modifies_source) if os.path.lexists(run.project_root / ".git") else None
+    inputs = resolve_inputs(run, stage, git)
+    if (checkout != saved["checkout"] or _input_links(run, stage) != saved["links"]
+            or {name: asdict(item) for name, item in inputs.items()} != saved["inputs"]
+            or _reused_originals(run, stage) != saved["reused_originals"]):
+        raise ArtifactError("Retry inputs or checkout differ from the verified predecessor start")
+    if checkout is not None:
+        git.verify_retained(run.id, checkout)
+    verify_original_index(run, saved["originals"])
+    return inputs
+
+
+def _retry_eligibility(
+    run: RunSnapshot, holds: Mapping[str, str], *, db: sqlite3.Connection | None = None,
+) -> RetryEligibility:
+    stage = run.next_stage()
+    record = run.stages[stage.id] if stage else None
+    if run.pending_retry:
+        record = run.pending_retry.predecessor
+    stage_remaining, run_remaining = _retry_remaining(run, stage)
+    eligibility = RetryEligibility(run.id, stage.id if stage else None, run.iteration,
+                                   record.attempt_id if record else None, stage_remaining, run_remaining,
+                                   tuple(sorted(holds)),
+                                   reason="no_failed_predecessor")
+    if holds:
+        return replace(eligibility, reason="project_effect_hold")
+    if run.stopped or run.complete or stage is None or record is None or record.attempt_id is None:
+        return eligibility
+    if run.pending_retry:
+        return replace(eligibility, reason="retry_already_reserved")
+    if reason := _retry_refusal(run, stage, record):
+        return replace(eligibility, reason=reason)
+    try:
+        _verify_gates(db, run, stage)
+        _verify_retry_bindings(run, stage, record)
+    except ValueError as exc:
+        return replace(eligibility, reason="stale_retry_bindings", detail=str(exc))
+    return replace(eligibility, reason="eligible", token=_retry_token(run, stage, record, run.history_version))
+
+
 class RunStore:
     """Keep every run for one canonical project in one SQLite database."""
 
@@ -439,6 +523,54 @@ class RunStore:
         with self._database() as db:
             return self._run(db, run_id)
 
+    def inspect_retry(self, run_id: str) -> RetryEligibility:
+        """Evaluate retry eligibility without opening the original store in SQLite."""
+        for path, db in _LOCKED_CONNECTIONS.get():
+            if path == self.database_path:
+                return _retry_eligibility(self._run(db, run_id), _project_holds(db, self.project_root))
+        try:
+            with project_lock(self._directory, create=False) as project:
+                sources = project.sources(self.database_path)
+                if not sources:
+                    raise RunStateError(f"Missing state database {self.database_path}")
+                with private_copy(project, sources, self.database_path) as db:
+                    self._validate_database(db)
+                    result = _retry_eligibility(self._run(db, run_id), _project_holds(db, self.project_root))
+                project.verify_sources(sources, self.database_path)
+                return result
+        except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, RecursionError) as exc:
+            raise RunStateError(f"Cannot inspect retry in {self.database_path}: {exc}") from exc
+
+    def authorize_retry(
+        self, run_id: str, stage_id: str, *, predecessor: str, operator: str,
+        request_key: str, token: str, instructions: str = "",
+    ) -> RetryAuthorization:
+        """Reserve one same-slot successor and return its durable receipt."""
+        if not all(_nonblank(item) for item in (stage_id, predecessor, operator, request_key, token)) or not isinstance(
+            instructions, str,
+        ):
+            raise RetryRefused("invalid_retry_request")
+        with self._database() as db:
+            run = self._run(db, run_id)
+            intent = {"operator": operator, "request_key": request_key, "token": token, "instructions": instructions}
+            for receipt in run.retry_authorizations:
+                if (receipt.operator, receipt.request_key) == (operator, request_key):
+                    if (receipt.stage_id, receipt.predecessor, receipt.token, receipt.instructions) != (
+                        stage_id, predecessor, token, instructions,
+                    ):
+                        raise RetryRefused("conflicting_retry_request")
+                    return receipt
+            eligibility = _retry_eligibility(run, _project_holds(db, self.project_root), db=db)
+            if eligibility.reason != "eligible":
+                raise RetryRefused(eligibility.reason, eligibility.detail)
+            if (eligibility.stage_id, eligibility.predecessor, eligibility.token) != (stage_id, predecessor, token):
+                raise RetryRefused("stale_retry_token")
+            with db:
+                _append(db, run, RecordKind.RETRY, stage_id, attempt_id=predecessor, payload=intent)
+                current = _verified_transition(db, run)
+                assert current.pending_retry is not None
+                return current.pending_retry.authorization
+
     def read_attempt_original(
         self, run_id: str, attempt_id: str, *, purpose: str, artifact: str, path: str,
     ) -> "AttemptOriginal":
@@ -492,15 +624,14 @@ class RunStore:
         """Hold the project lock while the caller checks and records one attempt."""
         with self._database() as db:
             run = self._run(db, run_id)
-            for row in db.execute("SELECT * FROM runs"):
-                other = _snapshot(db, self.project_root, row)
-                if other.holds:
-                    raise InterruptedAttemptError(f"Project {self.project_root} has unresolved effects for "
-                                                  f"attempt {other.holds[0]} in run {other.id}")
+            if holds := _project_holds(db, self.project_root):
+                attempt, owner = next(iter(holds.items()))
+                raise InterruptedAttemptError(f"Project {self.project_root} has unresolved effects for "
+                                              f"attempt {attempt} in run {owner}")
             if run.stopped:
                 raise RunStateError(f"Run {run_id} is stopped")
-            if run.authorized_retries or run.iteration:
-                raise RunStateError("Dispatch of authorized retries and remediation requires later lifecycle gates")
+            if run.iteration:
+                raise RunStateError("Dispatch of remediation requires later lifecycle gates")
             yield RunExecution(db, run)
 
     def resolve_interrupted(
@@ -561,6 +692,34 @@ class RunStore:
                 })
                 return _verified_transition(db, run, complete=True)
 
+    def resolve_effects(
+        self, run_id: str, stage_id: str, *, attempt_id: str, operation_id: str, operator: str,
+    ) -> RunSnapshot:
+        """Reconcile a finished attempt using only its saved operation evidence."""
+        if not all(_nonblank(item) for item in (stage_id, attempt_id, operation_id, operator)):
+            raise RunStateError("Resolution requires a stage, attempt, operation and operator")
+        with self._database() as db:
+            run = self._run(db, run_id)
+            record = run.stages.get(stage_id)
+            if (record is None or record.attempt_id != attempt_id
+                    or record.status not in (StageStatus.FAILED, StageStatus.TIMED_OUT, StageStatus.STOPPED)):
+                raise RunStateError("Resolution requires a matching finished attempt")
+            if saved := record.evidence.get("effect_clearance"):
+                if (saved["proof"]["operation"], saved["operator"]) == (operation_id, operator):
+                    return run
+                raise RunStateError("A different clearance already exists for this attempt")
+            if attempt_id not in run.holds:
+                raise RunStateError("Resolution requires a matching effect hold")
+            try:
+                proof = effect_evidence.clearance(attempt_id, record.evidence, operation_id)
+                with db:
+                    _append(db, run, RecordKind.CLEARANCE, stage_id, attempt_id=attempt_id, payload={
+                        "operator": operator, "recorded_at": datetime.now(timezone.utc).isoformat(), "proof": proof,
+                    })
+                    return _verified_transition(db, run)
+            except (ValueError, sqlite3.Error) as exc:
+                raise RunStateError(f"Cannot resolve effects for attempt {attempt_id}: {exc}") from exc
+
 
 @dataclass(frozen=True)
 class AttemptOriginal:
@@ -601,18 +760,30 @@ class RunExecution:
         self.verify_gates(stage)
         root = self.snapshot.project_root
         git = GitRevisions(root)
-        inputs = resolve_inputs(self.snapshot, stage, git)
-        checkout = git.head() if os.path.lexists(root / ".git") else None
+        retry = self.snapshot.pending_retry
+        claim = None
+        if retry is None:
+            inputs = resolve_inputs(self.snapshot, stage, git)
+            checkout = git.head() if os.path.lexists(root / ".git") else None
+        else:
+            if reason := _retry_refusal(self.snapshot, stage, retry.predecessor, reserved=True):
+                raise RetryRefused(reason)
+            try:
+                inputs = _verify_retry_bindings(self.snapshot, stage, retry.predecessor)
+            except ValueError as exc:
+                raise RetryRefused("stale_retry_bindings", str(exc)) from exc
+            checkout = retry.predecessor.evidence["checkout"]
+            claim = retry.authorization.sequence
         attempt_id = uuid4().hex
         paths, destinations = prepare_outputs(self.snapshot, stage, inputs, attempt_id)
-        originals = retain_inputs(self.snapshot, inputs)
-        if checkout is not None:
-            git.retain(self.snapshot.id, checkout)
-        reused = {
-            name: {raw: sha256(attempt_artifacts.read_file(root, raw)).hexdigest()
-                   for raw in self.snapshot.artifact_mapping[name]["paths"]}
-            for name in stage.outputs if self.snapshot.artifact_mapping[name].get("reuse_original")
-        }
+        if retry is None:
+            originals = retain_inputs(self.snapshot, inputs)
+            if checkout is not None:
+                git.retain(self.snapshot.id, checkout)
+            reused = _reused_originals(self.snapshot, stage)
+        else:
+            originals = {name: ArtifactEvidence(**item) for name, item in retry.predecessor.evidence["originals"].items()}
+            reused = retry.predecessor.evidence["reused_originals"]
         evidence = {
             "inputs": {name: asdict(item) for name, item in inputs.items()},
             "originals": {name: asdict(item) for name, item in originals.items()},
@@ -628,10 +799,10 @@ class RunExecution:
                 if name in reused:
                     original = path.relative_to(root / attempt_artifacts.attempt_directory(self.snapshot.id, attempt_id)
                                                 / "staging").as_posix()
-                    publish_new_file(root, relative, attempt_artifacts.read_file(root, original))
+                    publish_new_file(root, relative, attempt_artifacts.verify_file(root, original, reused[name][original]))
         with self._db:
             _append(self._db, self.snapshot, RecordKind.START, stage_id, attempt_id=attempt_id, payload={
-                **evidence, "claim": None,
+                **evidence, "claim": claim,
             })
             _verified_transition(self._db, self.snapshot)
         self._stage = stage
@@ -762,14 +933,64 @@ class RunExecution:
         acquisition = agent_acquisition(stage)
         if acquisition == "workspace" and self._workspace is None:
             raise RunStateError("Restricted worker dispatch requires a prepared workspace handoff")
+        if retry := self.snapshot.pending_retry:
+            self.verify_gates(stage)
+            try:
+                _verify_retry_bindings(self.snapshot, stage, retry.predecessor)
+            except ValueError as exc:
+                raise RetryRefused("stale_retry_bindings", str(exc)) from exc
         self._write_checkpoint(RecordKind.DISPATCH, {
             "operation": attempt, "worker": worker, "acquisition": acquisition,
             "workspace": self._workspace.dispatch_identity() if self._workspace is not None else None,
         })
-        result = adapter.execute(request)
-        self._execution_result = execution_evidence(result)
-        self._execution_text = result.text
+        from .opencode import OpenCodeAdapter
+
+        self._begin_phase(Phase.WORKER_COMPLETION)
+        if type(adapter) is OpenCodeAdapter:
+            result = adapter._execute_with_phases(
+                request, begin=self._begin_phase, observe=self._observe_phase, worker=worker,
+            )
+        else:
+            result = adapter.execute(request)
+        observed = execution_evidence(result)
+        if result.status is not ExecutionStatus.SUCCESS:
+            self._observe_phase(Phase.WORKER_COMPLETION, effect_evidence.completion_failure_fact(self._phases),
+                                observed)
+        self._execution_result = observed
         return result
+
+    @property
+    def _phases(self) -> dict:
+        return self._evidence.get("phases", {})
+
+    def _begin_phase(self, phase: Phase) -> None:
+        start = effect_evidence.intent(
+            self.snapshot.id, self._stage.id, self.snapshot.iteration, self._attempt_id, phase,
+        )
+        self._record_phase(RecordKind.PHASE_INTENT, start)
+
+    def _observe_phase(self, phase: Phase, fact: Fact, execution: Mapping | None = None) -> None:
+        verifier = (self._evidence["dispatch"]["worker"]
+                    if fact in {Fact.RESTRICTED_RETURN, Fact.VERIFIED_COMPLETION} else "runner-v1")
+        observation = effect_evidence.observation(
+            self._phases[phase]["intent"], fact, verifier,
+            effect_evidence.digest(execution) if phase is Phase.WORKER_COMPLETION and execution is not None else None,
+        )
+        self._record_phase(RecordKind.EFFECT_OBSERVATION, observation, execution=execution)
+
+    def _record_phase(self, kind: RecordKind, payload: dict, *, execution: Mapping | None = None) -> None:
+        try:
+            phases = effect_evidence.apply_record(
+                self._phases, payload, observed=kind is RecordKind.EFFECT_OBSERVATION,
+                binding=(self.snapshot.id, self._stage.id, self.snapshot.iteration, self._attempt_id),
+                dispatch=self._evidence["dispatch"],
+            )
+            if execution is not None:
+                effect_evidence.validate_attempt_result(phases, execution, inputs=self._evidence["inputs"])
+            self._write_checkpoint(kind, payload)
+        except (RunStateError, ValueError) as exc:
+            raise PhaseJournalError(str(exc)) from exc
+        self._evidence["phases"] = phases
 
     def _prepare_workspace_handoff(self, profile: str, inputs: Mapping[str, bytes]):
         from .trusted_import import prepare
@@ -782,7 +1003,7 @@ class RunExecution:
         return self._workspace, verified
 
     def _seal_agent(self, worker: "RestrictedWorker | None" = None) -> None:
-        from .reviewer import publish_review_response
+        from .reviewer import MalformedReviewResponse, publish_review_response
 
         stage, attempt = self._stage, self._attempt_id
         observed = getattr(self, "_execution_result", None)
@@ -790,26 +1011,42 @@ class RunExecution:
         if (stage is None or attempt is None or self._finished or observed is None
                 or observed["status"] != ExecutionStatus.SUCCESS or dispatch is None
                 or "artifact_publication" in self._evidence
+                or not effect_evidence.invocations_verified(self._phases)
                 or not attempt_artifacts.verified_worker_effects(
                     dispatch["worker"], self.snapshot.id, stage.id, attempt, observed,
                 )):
             raise ArtifactError("Agent completion requires attributable execution and verified worker effects")
+        if Phase.PUBLICATION in self._phases:
+            raise ArtifactError("A fresh publication attempt is required after a recorded publication intent")
+        if "observation" not in self._phases[Phase.WORKER_COMPLETION]:
+            self._observe_phase(Phase.WORKER_COMPLETION, Fact.VERIFIED_COMPLETION, observed)
         handoff = None
-        if dispatch["acquisition"] == "workspace":
-            from .restricted_worker import RestrictedWorker
-            from .trusted_import import import_outputs
+        try:
+            if dispatch["acquisition"] == "workspace":
+                from .restricted_worker import RestrictedWorker
+                from .trusted_import import import_outputs
 
-            completed = worker.completed_handoff if type(worker) is RestrictedWorker else None
-            if completed is None or self._workspace is None or completed.handoff is not self._workspace:
-                raise ArtifactError("Attempt requires a completed, runner-owned workspace handoff")
-            claims, handoff = import_outputs(
-                self.snapshot, stage, attempt, self._evidence, self._workspace, self.output_paths,
-                expected_capture=completed.capture_digest)
-        else:
-            claims = publish_review_response(
-                self.snapshot, stage, attempt, self._execution_text, self.inputs, self.output_paths,
-            )
-        self._seal(RecordKind.PUBLICATION, {}, observed, claims, handoff=handoff)
+                completed = worker.completed_handoff if type(worker) is RestrictedWorker else None
+                if completed is None or self._workspace is None or completed.handoff is not self._workspace:
+                    raise ArtifactError("Attempt requires a completed, runner-owned workspace handoff")
+                claims, handoff = import_outputs(
+                    self.snapshot, stage, attempt, self._evidence, self._workspace, self.output_paths,
+                    expected_capture=completed.capture_digest,
+                    before_write=lambda: self._begin_phase(Phase.PUBLICATION),
+                )
+            else:
+                self._begin_phase(Phase.PUBLICATION)
+                claims = publish_review_response(
+                    self.snapshot, stage, attempt, cast(str, observed["text"]), self.inputs, self.output_paths,
+                )
+            self._seal(RecordKind.PUBLICATION, {}, observed, claims, handoff=handoff)
+        except MalformedReviewResponse:
+            self._observe_phase(Phase.PUBLICATION, Fact.MALFORMED_REVIEW, observed)
+            raise
+        except (ArtifactError, OSError):
+            if Phase.PUBLICATION in self._phases:
+                self._observe_phase(Phase.PUBLICATION, Fact.PUBLICATION_FAILED)
+            raise
 
     def _seal(self, kind: RecordKind, revisions: Mapping[str, str], execution: object,
               claims: Mapping[str, ArtifactEvidence], *, handoff: Mapping | None = None) -> None:
@@ -845,6 +1082,12 @@ class RunExecution:
         except ValueError as exc:
             raise RunStateError(str(exc)) from exc
         saved = dict(evidence)
+        if stage.kind == "agent":
+            observed = getattr(self, "_execution_result", None)
+            if saved.get("execution") != observed:
+                raise RunStateError("Outcome differs from the observed adapter result")
+            if observed is not None and "observation" not in self._phases[Phase.WORKER_COMPLETION]:
+                self._observe_phase(Phase.WORKER_COMPLETION, Fact.ADAPTER_RESULT, observed)
         if status is StageStatus.SUCCEEDED:
             assert self._attempt_id is not None
             self.verify_gates(stage)
@@ -870,24 +1113,37 @@ class RunExecution:
         assert self._stage is not None and self._attempt_id is not None
         try:
             with self._db:
+                if kind is RecordKind.PUBLICATION:
+                    observation = effect_evidence.observation(
+                        self._phases[Phase.PUBLICATION]["intent"], Fact.PUBLICATION_SEALED,
+                        "runner-v1", effect_evidence.digest(payload),
+                    )
+                    _append(self._db, self.snapshot, RecordKind.EFFECT_OBSERVATION, self._stage.id,
+                            attempt_id=self._attempt_id, payload=observation)
                 _append(self._db, self.snapshot, kind, self._stage.id, attempt_id=self._attempt_id, payload=payload)
                 _verified_transition(self._db, self.snapshot)
         except (sqlite3.Error, TypeError, ValueError, OverflowError, RecursionError) as exc:
             raise RunStateError(f"Cannot write attempt checkpoint for run {self.snapshot.id}: {exc}") from exc
-        key = "dispatch" if kind is RecordKind.DISPATCH else kind.value
-        self._evidence[key] = dict(payload)
+        if kind not in {RecordKind.PHASE_INTENT, RecordKind.EFFECT_OBSERVATION}:
+            key = "dispatch" if kind is RecordKind.DISPATCH else kind.value
+            self._evidence[key] = dict(payload)
 
     def _write_outcome(self, status: StageStatus, evidence: Mapping[str, object]) -> None:
         stage, attempt_id = self._stage, self._attempt_id
         assert stage is not None and attempt_id is not None
+        failure = None
+        if status is not StageStatus.SUCCEEDED:
+            failure = (effect_evidence.failure_kind(self._phases, evidence)
+                       if stage.kind == "agent" else FailureKind.TERMINAL)
         try:
             with self._db:
-                if stage.kind == "agent" and status is not StageStatus.SUCCEEDED:
+                if (stage.kind == "agent" and status is not StageStatus.SUCCEEDED
+                        and not effect_evidence.all_effects_known(self._phases)):
                     _append(self._db, self.snapshot, RecordKind.HOLD, stage.id, attempt_id=attempt_id,
                             payload={"reason": "External effects remain unverified after failure"})
                 _append(self._db, self.snapshot, RecordKind.OUTCOME, stage.id, attempt_id=attempt_id, payload={
                     "status": status, "evidence": evidence, "resolution": None,
-                    "failure_kind": None if status is StageStatus.SUCCEEDED else "terminal",
+                    "failure_kind": failure,
                 })
                 _verified_transition(self._db, self.snapshot, complete=True)
         except (sqlite3.Error, TypeError, ValueError, OverflowError, RecursionError) as exc:

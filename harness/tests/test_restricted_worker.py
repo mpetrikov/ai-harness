@@ -25,6 +25,7 @@ from unittest.mock import Mock, patch
 from harness.artifacts import ArtifactError, GitRevisions
 from harness.attempt_artifacts import attempt_directory
 from harness.checks import SDLC_CHECKS
+from harness.effect_evidence import Phase
 from harness.execution import ExecutionRequest, ExecutionResult, ExecutionStatus, execution_evidence
 from harness.opencode import OpenCodeAdapter
 from harness.orchestration import AdvanceStatus, SequentialOrchestrator, decide_approval
@@ -560,6 +561,8 @@ class RestrictedWorkerTest(unittest.TestCase):
                 with self.assertRaises(ContainmentUnknown):
                     execution._dispatch_agent(adapter, ExecutionRequest("fixture", "fixture", self.project, 12))
             self.assertIsNone(worker.completed_handoff)
+            pending = store.inspect(run).stages["author"].evidence["phases"][Phase.WORKER_COMPLETION]
+            self.assertNotIn("observation", pending)
             with self.assertRaises(ArtifactError):
                 execution._seal_agent(worker)
         self.assertTrue((handoff.directory / "intent.json").is_file())

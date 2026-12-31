@@ -216,7 +216,7 @@ def _verified_group(run, stage, started: Mapping, captured: dict, directories: s
 
 
 def import_outputs(run, stage, attempt: str, started: Mapping, handoff: WorkspaceHandoff, output_paths,
-                   *, expected_capture: str):
+                   *, expected_capture: str, before_write=lambda: None):
     from .stage_evidence import resolve_inputs, verify_original_index
 
     if (handoff.attempt != attempt or handoff.directory != run.project_root / _directory(run, attempt)
@@ -245,6 +245,7 @@ def import_outputs(run, stage, attempt: str, started: Mapping, handoff: Workspac
             content = selected[destination]
             files[relative] = content
             claims.setdefault(name, {})[relative.as_posix()] = sha256(content).hexdigest()
+    before_write()
     for relative, content in files.items():
         publish_new_file(run.project_root, relative, content)
     return {name: ArtifactEvidence("files", files=items) for name, items in claims.items()}, {
