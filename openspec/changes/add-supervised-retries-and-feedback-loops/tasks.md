@@ -59,8 +59,7 @@ Depends on 1 and 2. Accept when verified safe technical failures can earn fresh 
 **Owner accepted Tasks 3.1–3.3 and Stage 3 overall offline.**
 [Independent follow-up D](review-stage-3-followup-d.md) returned PASS on
 the [Fixes D slice](review-stage-3-fixes-d.md#verified-slice). S3-F1–F7 are
-closed. Stage 3 has 3/3 accepted and the change has 8/18. Stage 4 is technically
-ready, planned and unstarted. Production admission and live dispatch stay closed.
+closed. Stage 3 has 3/3 accepted. Production admission and live dispatch stay closed.
 
 - [x] 3.1 Add versioned phase intents and effect observations around preflight, prompt, worker completion and publication. Test verified pre-call failure, preflight/plugin effects, network failure, malformed reviewer output, invalid adapter object, late timeout, surviving child, partial local effects and uncertain Release delivery. Confirm a CLI exit, flag or arbitrary file cannot clear a domain.
   - **Independent PASS. Owner accepted offline.** Fixes D joins prompt and publication observations with the bound result when it becomes available. [Task 3.1 report](implementation-task-3-1.md) · [Fixes D](review-stage-3-fixes-d.md#contract-coverage-matrix).
@@ -73,8 +72,17 @@ ready, planned and unstarted. Production admission and live dispatch stay closed
 
 Depends on 1 and 2. Accept when a complete report set yields an unambiguous gate verdict and an original feedback context. Review report authority and target intersection. Read-only eligibility is the only remediation entry point at this checkpoint.
 
-- [ ] 4.1 Use one strict versioned schema across QA and controlled reviews. Validate all applicable pairs before a typed Quality Gate decision. Cover both duplicate-key orders, wrong identities, false with missing findings, blocked or unrun checks, negative QA with malformed Security Review, a missing last pair, and recovery of a verified negative as failure only.
-- [ ] 4.2 Add read-only route and budget inspection and the verified original request context for Backend and Frontend. Exercise incompatible target sets, no applicable writer, UI approval, security feedback, original result and findings delivery, and attempts to substitute scope, permissions or paths through feedback. Verify original plan, diff, approval and role bindings. Expose no Python or CLI remediation mutation here.
+**Owner accepted Tasks 4.1–4.2 and Stage 4 overall offline.** The
+[independent follow-up](review-stage-4-followup.md) returned PASS and closed
+S4-F1 and S4-F2 on the [verified slice](review-stage-4-fixes.md#verified-slice).
+Stage 4 has 2/2 accepted and the change has 10/18. Stage 5 is GO for offline
+implementation and has yet to start. Production admission and live dispatch stay closed.
+
+- [x] 4.1 Use one strict versioned schema across QA and controlled reviews. Validate all applicable pairs before a typed Quality Gate decision. Cover both duplicate-key orders, wrong identities, false with missing findings, blocked or unrun checks, negative QA with malformed Security Review, a missing last pair, and recovery of a verified negative as failure only.
+  - **Implemented. Independent offline PASS. Owner accepted offline.** [Task 4.1 report](implementation-task-4-1.md) · [Stage 4 review](review-stage-4.md) · [Follow-up](review-stage-4-followup.md).
+
+- [x] 4.2 Add read-only route and budget inspection and the verified original request context for Backend and Frontend. Exercise incompatible target sets, no applicable writer, UI approval, security feedback, original result and findings delivery, and attempts to substitute scope, permissions or paths through feedback. Verify original plan, diff, approval and role bindings. Expose no Python or CLI remediation mutation here.
+  - **Implemented. Independent offline PASS. Owner accepted offline.** [Task 4.2 report](implementation-task-4-2.md) · [Initial findings](review-stage-4.md) · [Fixes and verified slice](review-stage-4-fixes.md). The [independent follow-up](review-stage-4-followup.md) closed S4-F1 and S4-F2. Stage 4 overall passed offline review.
 
 ## 5. Atomic remediation and candidate verification
 

@@ -240,7 +240,10 @@ def validate_attempt_result(phases: Mapping, execution: Mapping | None, *, input
         if not isinstance(revision, str):
             raise ValueError("Malformed review requires a bound integrated revision")
         try:
-            review_response_bytes(execution["text"], publication["stage_id"], publication["attempt_id"], revision)
+            review_response_bytes(
+                execution["text"], publication["stage_id"], publication["attempt_id"], revision,
+                run_id=publication["run_id"], iteration=publication["iteration"],
+            )
         except MalformedReviewResponse:
             return
         raise ValueError("Valid reviewer response conflicts with the malformed review observation")

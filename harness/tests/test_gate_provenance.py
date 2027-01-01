@@ -4,15 +4,18 @@ import subprocess
 import tempfile
 import unittest
 from dataclasses import asdict, replace
+from hashlib import sha256
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from harness.artifacts import ArtifactError, capture_files, publish_new_file
+from harness.artifacts import ArtifactError, ArtifactEvidence, capture_files, publish_new_file
 from harness.attempt_artifacts import attempt_directory
 from harness.checks import SDLC_CHECKS
+from harness.effect_evidence import FailureKind
 from harness.execution import ExecutionResult, ExecutionStatus
-from harness.orchestration import AdvanceStatus, SequentialOrchestrator, decide_approval, inspect_approval
+from harness.orchestration import AdvanceStatus, CheckContext, SequentialOrchestrator, decide_approval, inspect_approval
 from harness.run_state import RunExecution, RunStateError, RunStore, StageStatus
+from harness.stage_evidence import REPORT_FINDINGS, report_template
 from harness.tests.test_orchestration import files, plan, stage
 from .state_fixtures import component_run, replace_record, offline_workers, saved_file, staged_file
 
@@ -341,15 +344,15 @@ class GateProvenanceTests(unittest.TestCase):
         stages = [
             stage("integration", "deterministic_gate", inputs=("source-baseline",),
                   outputs=("integrated-revision", "code-review-diff")),
-            stage("testing", inputs=("integrated-revision",), outputs=(REPORT_STAGES["testing"],),
+            stage("testing", inputs=("integrated-revision",), outputs=(REPORT_STAGES["testing"], REPORT_FINDINGS[REPORT_STAGES["testing"]]),
                   dependencies=("integration",)),
             replace(stage("code-review", inputs=("integrated-revision", "code-review-diff"),
-                          outputs=(REPORT_STAGES["code-review"],), dependencies=("integration",)),
+                          outputs=(REPORT_STAGES["code-review"], REPORT_FINDINGS[REPORT_STAGES["code-review"]]), dependencies=("integration",)),
                     role="code-reviewer"),
-            *(stage(name, inputs=("integrated-revision",), outputs=(REPORT_STAGES[name],),
+            *(stage(name, inputs=("integrated-revision",), outputs=(REPORT_STAGES[name], REPORT_FINDINGS[REPORT_STAGES[name]]),
                      dependencies=("integration",)) for name in ("design-review", "security-review")),
             stage("quality-gate", "deterministic_gate",
-                  inputs=("integrated-revision", *REPORT_STAGES.values()), outputs=("quality-gate-evidence",),
+                  inputs=("integrated-revision", *REPORT_STAGES.values(), *REPORT_FINDINGS.values()), outputs=("quality-gate-evidence",),
                   dependencies=tuple(REPORT_STAGES)),
         ]
         if indirect:
@@ -360,6 +363,7 @@ class GateProvenanceTests(unittest.TestCase):
             "source-baseline": REVISION, "integrated-revision": REVISION,
             "quality-gate-evidence": files(output), "code-review-diff": files("records/review.diff"),
             **{artifact: files(f"records/{artifact}.json") for artifact in REPORT_STAGES.values()},
+            **{artifact: files(f"records/{artifact}.md") for artifact in REPORT_FINDINGS.values()},
             **(bindings or {}),
         }
         if approval:
@@ -375,15 +379,20 @@ class GateProvenanceTests(unittest.TestCase):
     def write_report(self, run, name, request, **overrides):
         artifact = REPORT_STAGES[name]
         record = self.store.inspect(run.id).stages[name]
-        staged_file(request, artifact).write_text(json.dumps({
-            "artifact_id": artifact, "stage_id": name, "attempt_id": record.attempt_id,
-            "passed": True, "revision": self.baseline, **overrides,
-        }))
+        report = report_template(artifact, name, record.attempt_id, self.baseline, run_id=run.id, iteration=0)
+        report.update(passed=True, disposition="pass")
+        report.update(overrides)
+        if overrides.get("passed") is False and "disposition" not in overrides:
+            report["disposition"] = "actionable-defect"
+        staged_file(request, artifact).write_text(json.dumps(report))
+        staged_file(request, REPORT_FINDINGS[artifact]).write_text("Fixture findings")
         return self.adapter.execute.return_value
 
-    def produce_reports(self, run, **last_overrides):
+    def produce_reports(self, run, *, qa_defect=False, **last_overrides):
         for name in REPORT_STAGES:
             overrides = last_overrides if name == "security-review" else {}
+            if name == "testing" and qa_defect:
+                overrides = {"passed": False}
             self.adapter.execute.side_effect = lambda request: self.write_report(run, name, request, **overrides)
             self.completed(run, name)
         self.adapter.execute.side_effect = None
@@ -480,7 +489,10 @@ class GateProvenanceTests(unittest.TestCase):
     def test_mismatched_report_identity_is_rejected(self):
         for overrides in (
             {"stage_id": "code-review"}, {"attempt_id": "different"}, {"artifact_id": "code-review-result"},
-            {"revision": "a" * 40}, {"passed": "true"},
+            {"revision": "a" * 40}, {"passed": "true"}, {"run_id": "another-run"}, {"iteration": 1},
+            {"iteration": False}, {"version": 2}, {"version": True}, {"unexpected": "field"},
+            {"findings_artifact_id": "elsewhere"}, {"disposition": "unknown"}, {"disposition": []},
+            {"passed": True, "disposition": "actionable-defect"},
         ):
             with self.subTest(overrides=overrides):
                 self.new_project()
@@ -489,6 +501,160 @@ class GateProvenanceTests(unittest.TestCase):
                 blocked = self.runner.advance(run.id)
                 self.assertIs(blocked.status, AdvanceStatus.BLOCKED)
                 self.assertIs(self.store.inspect(run.id).stages["testing"].status, StageStatus.FAILED)
+
+    def test_qa_publication_rejects_duplicate_decisions_and_invalid_findings(self):
+        for problem in ("true-then-false", "false-then-true", "missing", "blank", "alias"):
+            with self.subTest(problem=problem):
+                self.new_project()
+                run = self.create_quality_run()
+
+                def write(request):
+                    result = self.write_report(run, "testing", request, passed=problem == "true-then-false")
+                    report = staged_file(request, "test-results")
+                    findings = staged_file(request, "defect-reports")
+                    if problem in ("true-then-false", "false-then-true"):
+                        duplicate = "false" if problem == "true-then-false" else "true"
+                        report.write_text(report.read_text()[:-1] + f', "passed": {duplicate}}}')
+                    elif problem == "blank":
+                        findings.write_text("  \n")
+                    else:
+                        findings.unlink()
+                        if problem == "alias":
+                            os.link(report, findings)
+                    return result
+
+                self.adapter.execute.side_effect = write
+                self.assertIn(self.runner.advance(run.id).status, (AdvanceStatus.BLOCKED, AdvanceStatus.FAILED))
+                saved = self.store.inspect(run.id).stages["testing"]
+                self.assertIs(saved.status, StageStatus.FAILED)
+                self.assertNotIn("artifact_publication", saved.evidence)
+                for [destination] in saved.evidence["destinations"].values():
+                    self.assertFalse((self.root / destination).exists())
+
+    def test_duplicate_qa_cannot_reload_or_recover_even_with_matching_seal(self):
+        for interrupted in (False, True):
+            for passed in (False, True):
+                with self.subTest(interrupted=interrupted, passed=passed):
+                    self.new_project()
+                    run = self.create_quality_run()
+
+                    def write(request):
+                        result = self.write_report(run, "testing", request, passed=passed)
+                        report = staged_file(request, "test-results")
+                        first = "false" if passed else "true"
+                        report.write_text(f'{{"passed": {first}, ' + report.read_text()[1:])
+                        return result
+
+                    self.adapter.execute.side_effect = write
+                    # Seed a matching workspace capture and seal with the permissive predecessor parser.
+                    with patch("harness.stage_evidence.strict_report_json", side_effect=json.loads):
+                        if interrupted:
+                            with patch.object(RunExecution, "finish", side_effect=RunStateError("Outcome interrupted")):
+                                result = self.runner.advance(run.id)
+                            self.assertIs(result.status, AdvanceStatus.INTERRUPTED)
+                        else:
+                            result = self.runner.advance(run.id)
+                            self.assertIs(result.status, AdvanceStatus.COMPLETED)
+                    store = RunStore(self.root)
+                    with self.assertRaisesRegex(RunStateError, "duplicate JSON key"):
+                        if interrupted:
+                            store.resolve_interrupted(run.id, "testing", attempt_id=result.attempt_id,
+                                                      operator="offline", prior_work_stopped=True)
+                        else:
+                            store.inspect(run.id)
+                    self.adapter.execute.assert_called_once()
+
+    def test_quality_declines_negative_qa_with_incomplete_or_invalid_last_pair(self):
+        artifact = "security-review-result"
+        for problem in ("malformed", "missing findings", "blocked", "unrun", "stale input", "duplicate link"):
+            with self.subTest(problem=problem):
+                self.new_project()
+                run = self.create_quality_run()
+                overrides = {"passed": False, "disposition": problem} if problem in ("blocked", "unrun") else {}
+                self.produce_reports(run, qa_defect=True, **overrides)
+                self.adapter.execute.reset_mock()
+
+                if problem in ("blocked", "unrun"):
+                    self.assertIs(self.runner.advance(run.id).status, AdvanceStatus.FAILED)
+                    record = self.store.inspect(run.id).stages["quality-gate"]
+                    self.assertIs(record.failure_kind, FailureKind.TERMINAL)
+                    self.assertNotIn("gate_negative", record.evidence)
+                else:
+                    with self.store.execution(run.id) as execution:
+                        attempt = execution.start("quality-gate")
+                        current = execution.snapshot
+                        inputs = dict(execution.inputs)
+                        record = current.stages["security-review"]
+                        if problem == "missing findings":
+                            del inputs[REPORT_FINDINGS[artifact]]
+                        elif problem == "stale input":
+                            inputs[artifact] = inputs["code-review-result"]
+                        elif problem == "duplicate link":
+                            current.producer_records["security-review"] = current.producer_records["design-review"]
+                        else:
+                            [path] = record.evidence["artifacts"][artifact]["files"]
+                            original = self.root / path
+                            original.chmod(0o600)
+                            # Supply matching claimed bytes to exercise the gate parser after the first defect.
+                            content = b'{"passed": true, "passed": false}'
+                            original.write_bytes(content)
+                            inputs[artifact] = ArtifactEvidence("files", files={path: sha256(content).hexdigest()})
+                            record.evidence["artifacts"][artifact] = asdict(inputs[artifact])
+                        ctx = CheckContext(current, attempt, inputs, execution.output_paths)
+                        with self.assertRaises(ArtifactError):
+                            SDLC_CHECKS["quality-gate"](ctx)
+                        persisted = self.store.inspect(run.id).stages["quality-gate"]
+                        self.assertNotIn("gate_negative", persisted.evidence)
+                        self.assertNotIn("gate_pass", persisted.evidence)
+                        self.assertFalse(ctx.output_paths["quality-gate-evidence"][0].exists())
+                self.adapter.execute.assert_not_called()
+
+    def test_recover_verified_negative_only_as_product_failure(self):
+        self.new_project()
+        run = self.create_quality_run()
+        self.produce_reports(run, qa_defect=True, passed=False)
+        self.adapter.execute.reset_mock()
+        with patch.object(RunExecution, "finish", side_effect=RunStateError("Outcome write interrupted")):
+            once = self.runner.advance(run.id)
+        self.assertIs(once.status, AdvanceStatus.INTERRUPTED)
+        store = RunStore(self.root)
+        before = store.inspect(run.id).stages["quality-gate"]
+        self.assertIs(before.status, StageStatus.IN_PROGRESS)
+        self.assertEqual(before.evidence["gate_negative"]["inputs"], before.evidence["inputs"])
+        links = before.evidence["gate_negative"]["links"]
+        for artifact, findings in REPORT_FINDINGS.items():
+            self.assertEqual(links[artifact], links[findings])
+        self.assertEqual(len({links[artifact] for artifact in REPORT_FINDINGS}), len(REPORT_FINDINGS))
+        self.assertNotIn("gate_pass", before.evidence)
+
+        def recover(**kwargs):
+            return store.resolve_interrupted(
+                run.id, "quality-gate", attempt_id=once.attempt_id, operator="offline", prior_work_stopped=True, **kwargs,
+            )
+
+        with self.assertRaisesRegex(RunStateError, "only as product failure"):
+            recover(stop_run=True)
+        with self.assertRaisesRegex(RunStateError, "cannot activate artifacts"):
+            recover(evidence={"artifacts": {"quality-gate-evidence": {}}})
+        last = saved_file(store, run, "security-review", "security-review-findings")
+        original = last.read_bytes()
+        last.chmod(0o600)
+        last.write_bytes(b"Stale evidence")
+        with self.assertRaisesRegex(RunStateError, "differs from its saved evidence"):
+            recover()
+        last.write_bytes(original)
+        recovered = recover()
+        failed = recovered.stages["quality-gate"]
+        self.assertIs(failed.status, StageStatus.FAILED)
+        self.assertIs(failed.failure_kind, FailureKind.PRODUCT)
+        self.assertNotIn("artifacts", failed.evidence)
+        self.assertIs(recovered.stages["release"].status, StageStatus.PENDING)
+        self.assertEqual(failed, store.inspect(run.id).stages["quality-gate"])
+        self.assertFalse((self.root / before.evidence["destinations"]["quality-gate-evidence"][0]).exists())
+        with self.assertRaisesRegex(RunStateError, "No matching interrupted attempt"):
+            recover()
+        self.assertIs(self.runner.advance(run.id).status, AdvanceStatus.BLOCKED)
+        self.adapter.execute.assert_not_called()
 
     def test_distinct_reports_pass_for_one_commit_and_a_negative_report_fails_quality(self):
         for passed in (True, False):
@@ -504,6 +670,10 @@ class GateProvenanceTests(unittest.TestCase):
                     self.assertEqual(json.loads(path.read_bytes())["revision"], self.baseline)
                 else:
                     self.assertFalse(path.exists())
+                    failed = self.store.inspect(run.id).stages["quality-gate"]
+                    self.assertIs(failed.failure_kind, FailureKind.PRODUCT)
+                    self.assertIn("gate_negative", failed.evidence)
+                    self.assertNotIn("artifacts", failed.evidence)
 
     def test_changed_or_removed_reports_persistently_block_release(self):
         for artifact in REPORT_STAGES.values():

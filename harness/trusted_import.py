@@ -253,13 +253,13 @@ def import_outputs(run, stage, attempt: str, started: Mapping, handoff: Workspac
     }
 
 
-def verify_sealed_capture(run, stage, attempt: str, started: Mapping, seal: Mapping, *, check_checkout: bool) -> None:
+def verify_sealed_capture(run, stage, attempt: str, started: Mapping, seal: Mapping, *, check_checkout: bool) -> dict[str, bytes]:
     dispatch = started["dispatch"]
     receipt = seal.get("handoff")
     if dispatch["acquisition"] != agent_acquisition(stage):
         raise ArtifactError("Invalid dispatched output acquisition method")
     if dispatch["acquisition"] == "controlled-review" and "handoff" not in seal:
-        return
+        return {}
     if dispatch["acquisition"] != "workspace" or receipt is None:
         raise ArtifactError("Publication differs from the dispatched output acquisition method")
     captured, directories, digest = _capture(run, attempt, dispatch)
@@ -274,3 +274,4 @@ def verify_sealed_capture(run, stage, attempt: str, started: Mapping, seal: Mapp
         for destination in started["destinations"][name]:
             if sha256(selected[destination]).hexdigest() != record["files"][destination]:
                 raise ArtifactError("Published artifact differs from the sealed workspace capture")
+    return selected

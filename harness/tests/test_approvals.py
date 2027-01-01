@@ -17,6 +17,7 @@ from harness.checks import SDLC_CHECKS
 from harness.execution import ExecutionResult, ExecutionStatus
 from harness.orchestration import AdvanceStatus, SequentialOrchestrator, decide_approval, inspect_approval
 from harness.planning import build_plan
+from harness.stage_evidence import report_template
 from harness.run_state import ProjectBusyError, RunStateError, RunStore, StageStatus
 from harness.tests.test_orchestration import files, plan, stage
 from harness.workflow import load_workflow
@@ -394,27 +395,25 @@ class ApprovalTests(unittest.TestCase):
                 response = message["review_response"]
                 attempt = self.store.inspect(run.id).stages[name].attempt_id
                 self.assertEqual(response.keys(), {findings, artifact})
-                self.assertEqual(response[artifact], {
-                    "artifact_id": artifact, "stage_id": name, "attempt_id": attempt,
-                    "revision": integrated, "passed": False,
-                })
+                self.assertEqual(response[artifact], report_template(
+                    artifact, name, attempt, integrated, run_id=run.id, iteration=0,
+                ))
                 response[findings] = f"Original {findings}"
-                response[artifact]["passed"] = True
+                response[artifact].update(passed=True, disposition="pass")
                 return ExecutionResult(ExecutionStatus.SUCCESS, 0.1, text=json.dumps(response))
             if name == "testing":
                 artifact = reports[name]
                 [contract] = message["json_reports"]
                 self.assertTrue(contract["path"].endswith("/staging/" + bindings[artifact]["paths"][0]))
-                self.assertIn("JSON boolean true", instructions)
-                self.assertIn("false if it failed", instructions)
+                self.assertIn('disposition "pass" with passed true', instructions)
+                self.assertIn("with passed false", instructions)
                 attempt = self.store.inspect(run.id).stages[name].attempt_id
                 self.assertIsNotNone(attempt)
                 self.assertIs(contract["template"]["passed"], False)
-                self.assertEqual(contract["template"], {
-                    "artifact_id": artifact, "stage_id": name, "attempt_id": attempt,
-                    "revision": integrated, "passed": False,
-                })
-                report = {**contract["template"], "passed": True}
+                self.assertEqual(contract["template"], report_template(
+                    artifact, name, attempt, integrated, run_id=run.id, iteration=0,
+                ))
+                report = {**contract["template"], "passed": True, "disposition": "pass"}
                 (request.cwd / contract["path"]).write_text(json.dumps(report), encoding="utf-8")
             else:
                 self.assertNotIn("json_reports", message)

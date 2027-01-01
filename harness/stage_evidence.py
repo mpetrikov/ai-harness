@@ -4,6 +4,7 @@ import json
 import re
 from collections.abc import Mapping
 from dataclasses import asdict
+from enum import StrEnum
 from hashlib import sha256
 from pathlib import Path
 
@@ -18,7 +19,28 @@ from .run_state import PlannedStage, RunSnapshot, StageStatus, _gate_pass
 from .workflow import REVIEW_RESPONSE
 
 
-REPORTS = frozenset({"test-results", "code-review-result", "design-review-result", "security-review-result"})
+REPORT_FINDINGS = {
+    "test-results": "defect-reports",
+    "code-review-result": "code-review-findings",
+    "design-review-result": "design-review-findings",
+    "security-review-result": "security-review-findings",
+}
+REPORTS = frozenset(REPORT_FINDINGS)
+REPORT_VERSION = 1
+
+
+class ReportDisposition(StrEnum):
+    PASS = "pass"
+    DEFECT = "actionable-defect"
+    BLOCKED = "blocked"
+    UNRUN = "unrun"
+
+
+REPORT_DECISION_INSTRUCTIONS = (
+    'Use disposition "pass" with passed true. Use "actionable-defect", "blocked", or "unrun" '
+    'with passed false. Explain defects and blockers in the paired findings artifact. '
+)
+
 
 
 class CheckoutDriftError(ArtifactError):
@@ -92,9 +114,12 @@ def resolve_inputs(
         inputs[name] = current
     if check_checkout:
         verify_input_checkout(run, inputs, git)
-    integrated = inputs.get("integrated-revision")
-    for name in sorted(REPORTS.intersection(inputs)):
-        saved_report_passed(run, name, inputs[name], integrated.revision if integrated else None)
+    if integrated := inputs.get("integrated-revision"):
+        for name in sorted(REPORTS.intersection(inputs)):
+            producer = _producer(run, name)
+            if (producer is None or run.stages[producer.id].evidence["inputs"].get("integrated-revision")
+                    != asdict(integrated)):
+                raise ArtifactError(f"Report {name!r} was not produced against the integrated revision")
     return inputs
 
 
@@ -133,51 +158,125 @@ def capture_outputs(
     return outputs
 
 
-def report_template(artifact: str, stage_id: str, attempt_id: str, revision: str) -> dict[str, str | bool]:
+def report_template(
+    artifact: str, stage_id: str, attempt_id: str, revision: str, *, run_id: str, iteration: int,
+) -> dict[str, str | int | bool]:
     return {
+        "version": REPORT_VERSION,
+        "run_id": run_id,
+        "iteration": iteration,
         "artifact_id": artifact,
         "stage_id": stage_id,
         "attempt_id": attempt_id,
         "revision": revision,
+        "findings_artifact_id": REPORT_FINDINGS[artifact],
         "passed": False,
+        "disposition": ReportDisposition.UNRUN,
     }
 
 
-def verify_report(
-    run: RunSnapshot, artifact: str, files: Mapping[str, str] | None, stage_id: str,
-    attempt_id: str | None, revision: str | None,
-) -> bool:
-    if not files or len(files) != 1 or not attempt_id or not revision:
-        raise ArtifactError(f"Report {artifact!r} requires file, attempt and integrated revision evidence")
-    [(path, digest)] = files.items()
-    content = verify_file(run.project_root, path, digest)
-    return _report_passed(content, artifact, stage_id, attempt_id, revision)
+def strict_report_json(content: str | bytes) -> object:
+    def unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ArtifactError("Report contains a duplicate JSON key")
+            result[key] = value
+        return result
 
-
-def _report_passed(content: bytes, artifact: str, stage_id: str, attempt_id: str, revision: str) -> bool:
     try:
-        report = json.loads(content)
-    except (OSError, ValueError, RecursionError) as exc:
-        raise ArtifactError(f"Cannot read report {artifact!r}: {exc}") from exc
-    expected = report_template(artifact, stage_id, attempt_id, revision)
-    if not isinstance(report, dict) or report.keys() != expected.keys() or any(
-        report.get(key) != value for key, value in expected.items() if key != "passed"
-    ):
-        raise ArtifactError(f"Report {artifact!r} has a mismatched artifact, producer, attempt or revision")
-    if type(report.get("passed")) is not bool:
-        raise ArtifactError(f"Report {artifact!r} requires a boolean passed result")
-    return report["passed"]
+        if isinstance(content, bytes):
+            content = content.decode("utf-8")
+        return json.loads(content, object_pairs_hook=unique_object)
+    except ArtifactError:
+        raise
+    except (ValueError, RecursionError) as exc:
+        raise ArtifactError("Report must be valid UTF-8 JSON with unique keys") from exc
 
 
-def saved_report_passed(run: RunSnapshot, artifact: str, evidence: ArtifactEvidence, revision: str | None) -> bool:
-    producer = _producer(run, artifact)
-    if producer is None:
-        raise ArtifactError(f"Report {artifact!r} has no producer in the saved plan")
-    record = run.stages[producer.id]
-    produced_revision = record.evidence["inputs"].get("integrated-revision", {}).get("revision")
-    if revision is not None and produced_revision != revision:
-        raise ArtifactError(f"Report {artifact!r} was not produced against the integrated revision")
-    return verify_report(run, artifact, evidence.files, producer.id, record.attempt_id, produced_revision)
+def validate_report_pair(
+    report: object, findings: bytes, artifact: str, stage_id: str, attempt_id: str, revision: str,
+    *, run_id: str, iteration: int,
+) -> ReportDisposition:
+    expected = report_template(artifact, stage_id, attempt_id, revision, run_id=run_id, iteration=iteration)
+    if not isinstance(report, dict) or report.keys() != expected.keys():
+        raise ArtifactError(f"Report {artifact!r} has unsupported or missing fields")
+    for key in expected.keys() - {"passed", "disposition"}:
+        if type(report[key]) is not type(expected[key]) or report[key] != expected[key]:
+            raise ArtifactError(f"Report {artifact!r} has a mismatched {key}")
+    if type(report["disposition"]) is not str:
+        raise ArtifactError(f"Report {artifact!r} requires a string disposition")
+    try:
+        disposition = ReportDisposition(report["disposition"])
+    except ValueError as exc:
+        raise ArtifactError(f"Report {artifact!r} has an unsupported disposition") from exc
+    if type(report["passed"]) is not bool or report["passed"] != (disposition is ReportDisposition.PASS):
+        raise ArtifactError(f"Report {artifact!r} requires a boolean passed value consistent with disposition")
+    try:
+        text = findings.decode("utf-8")
+    except UnicodeError as exc:
+        raise ArtifactError(f"Report {artifact!r} findings must be valid UTF-8 text") from exc
+    if not text.strip() or "\\0" in text:
+        raise ArtifactError(f"Report {artifact!r} findings must be nonempty text")
+    return disposition
+
+
+def _read_report_pair(
+    run: RunSnapshot, outputs: Mapping[str, dict], artifact: str, stage_id: str, attempt_id: str, revision: str,
+) -> ReportDisposition:
+    pair = {}
+    paths = set()
+    for name in (artifact, REPORT_FINDINGS[artifact]):
+        files = outputs.get(name, {}).get("files")
+        if not files or len(files) != 1:
+            raise ArtifactError(f"Report {artifact!r} requires a distinct original binding for {name!r}")
+        [(path, digest)] = files.items()
+        paths.add(path)
+        pair[name] = verify_file(run.project_root, path, digest)
+    if len(paths) != 2:
+        raise ArtifactError(f"Report {artifact!r} and its findings share a file")
+    return validate_report_pair(
+        strict_report_json(pair[artifact]), pair[REPORT_FINDINGS[artifact]], artifact, stage_id, attempt_id, revision,
+        run_id=run.id, iteration=run.iteration,
+    )
+
+
+def quality_reports(run: RunSnapshot, inputs: Mapping[str, ArtifactEvidence]) -> dict[str, ReportDisposition]:
+    integrated = inputs.get("integrated-revision")
+    if integrated is None or integrated.revision is None:
+        raise ArtifactError("Quality verification requires integrated revision evidence")
+    applicable = {"test-results", "code-review-result"} | {
+        artifact for stage in run.plan for artifact in REPORTS.intersection(stage.outputs)
+    }
+    reports = {}
+    producer_links = set()
+    for artifact in (name for name in REPORT_FINDINGS if name in applicable):
+        producer = _producer(run, artifact)
+        if producer is None:
+            raise ArtifactError(f"Report {artifact!r} has no producer in the saved plan")
+        record = run.stages[producer.id]
+        link = run.producer_records.get(producer.id)
+        if (record.status is not StageStatus.SUCCEEDED or record.attempt_id is None
+                or link is None or link in producer_links):
+            raise ArtifactError(f"Report {artifact!r} requires a distinct current producer")
+        producer_links.add(link)
+        if record.evidence["inputs"].get("integrated-revision") != asdict(integrated):
+            raise ArtifactError(f"Report {artifact!r} was not produced against the integrated revision")
+        outputs = record.evidence["artifacts"]
+        for name in (artifact, REPORT_FINDINGS[artifact]):
+            if name not in inputs or outputs.get(name) != asdict(inputs[name]):
+                raise ArtifactError(f"Quality verification requires current original evidence for {name!r}")
+        reports[artifact] = _read_report_pair(run, outputs, artifact, producer.id, record.attempt_id, integrated.revision)
+    return reports
+
+
+def quality_defects(run: RunSnapshot, inputs: Mapping[str, ArtifactEvidence]) -> tuple[str, ...]:
+    reports = quality_reports(run, inputs)
+    blocked = [name for name, verdict in reports.items()
+               if verdict in (ReportDisposition.BLOCKED, ReportDisposition.UNRUN)]
+    if blocked:
+        raise ArtifactError(f"Quality verification blocked by reports: {', '.join(blocked)}")
+    return tuple(name for name, verdict in reports.items() if verdict is ReportDisposition.DEFECT)
 
 
 def prepare_outputs(
@@ -189,7 +288,11 @@ def prepare_outputs(
     validate_templates(run.artifact_mapping, generated)
     if REPORTS.intersection(stage.outputs):
         for name in REPORTS.intersection(stage.outputs):
+            findings = REPORT_FINDINGS[name]
+            if findings not in stage.outputs:
+                raise ArtifactError(f"Report {name!r} requires its own findings output")
             artifact_binding(run, name).require_generated_file(name)
+            artifact_binding(run, findings).require_generated_file(findings)
         integrated = inputs.get("integrated-revision")
         if integrated is None or not integrated.revision:
             raise ArtifactError(f"Reports for {stage.id!r} require the integrated revision")
@@ -282,13 +385,18 @@ def publish_outputs(
                 original = starting["reused_originals"][name][raw]
                 if digest != original or sha256(read_file(root, raw)).hexdigest() != original:
                     raise ArtifactError(f"Original artifact {name!r} changed after the attempt started")
-            if name in REPORTS:
-                revision = starting["inputs"]["integrated-revision"]["revision"]
-                _report_passed(content, name, stage.id, attempt_id, revision)
             inspect_path(root, destination, internal=True, fresh=True)
             expected[destination] = digest
             sources[destination] = (content, digest)
         outputs[name] = asdict(ArtifactEvidence("files", files=expected))
+    for name in sorted(REPORTS.intersection(outputs)):
+        findings = REPORT_FINDINGS[name]
+        [report_path] = outputs[name]["files"]
+        [findings_path] = outputs[findings]["files"]
+        validate_report_pair(
+            strict_report_json(sources[report_path][0]), sources[findings_path][0], name, stage.id, attempt_id,
+            starting["inputs"]["integrated-revision"]["revision"], run_id=run.id, iteration=run.iteration,
+        )
     for revision in revisions.values():
         git.retain(run.id, revision)
     for destination, (content, digest) in sources.items():
@@ -303,16 +411,16 @@ def completion_evidence(
 ) -> dict[str, dict]:
     require_untracked_artifact_storage(run.project_root)
     git = GitRevisions(run.project_root)
-    current_inputs = {
-        name: asdict(item) for name, item in resolve_inputs(run, stage, git, check_checkout=check_checkout).items()
-    }
-    if current_inputs != started["inputs"]:
+    inputs = resolve_inputs(run, stage, git, check_checkout=check_checkout)
+    if {name: asdict(item) for name, item in inputs.items()} != started["inputs"]:
         raise ArtifactError(f"Inputs for {stage.id!r} changed after the attempt started")
     verify_original_index(run, started["originals"])
     if started["checkout"] is not None:
         git.verify_retained(run.id, started["checkout"])
         if check_checkout and git.head() != started["checkout"]:
             raise ArtifactError(f"Checkout for {stage.id!r} changed after the attempt started")
+    if stage.id == "quality-gate" and quality_defects(run, inputs):
+        raise ArtifactError("A passing Quality Gate cannot bind actionable defects")
     outputs = capture_outputs(run, stage, revisions, started["destinations"])
     if check_checkout and "integrated-revision" in revisions:
         verify_checkout(git, "integrated-revision", revisions["integrated-revision"])
@@ -324,9 +432,17 @@ def verify_sealed_publication(run, stage, attempt_id, started, *, check_checkout
     from .trusted_import import verify_sealed_capture
 
     seal = started["artifact_publication"]
-    verify_sealed_capture(run, stage, attempt_id, started, seal, check_checkout=check_checkout)
+    captured = verify_sealed_capture(run, stage, attempt_id, started, seal, check_checkout=check_checkout)
     if stage.output_contract == REVIEW_RESPONSE:
         verify_review_publication(stage, attempt_id, started, seal)
+    else:
+        for name in sorted(REPORTS.intersection(stage.outputs)):
+            [report_path] = started["destinations"][name]
+            [findings_path] = started["destinations"][REPORT_FINDINGS[name]]
+            validate_report_pair(
+                strict_report_json(captured[report_path]), captured[findings_path], name, stage.id, attempt_id,
+                started["inputs"]["integrated-revision"]["revision"], run_id=seal["run_id"], iteration=seal["iteration"],
+            )
 
 
 def verify_saved_production(run: RunSnapshot, stage: PlannedStage) -> None:
@@ -356,4 +472,4 @@ def verify_production(
     if reports:
         revision = started["inputs"].get("integrated-revision", {}).get("revision")
         for name in sorted(reports):
-            verify_report(run, name, outputs[name]["files"], stage.id, attempt_id, revision)
+            _read_report_pair(run, outputs, name, stage.id, attempt_id, revision)

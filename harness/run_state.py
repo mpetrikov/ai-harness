@@ -17,7 +17,7 @@ from .effect_evidence import Fact, FailureKind, Phase, PhaseJournalError
 from .artifacts import ArtifactError, ArtifactEvidence, GitRevisions, publish_new_file, require_untracked_artifact_storage
 from .execution import ExecutionRequest, ExecutionStatus, execution_evidence
 from .lifecycle import (
-    RecordKind, RetryAuthorization, RunSnapshot, StageRecord, StageStatus,
+    GATE_PASS_VERSION, RecordKind, RetryAuthorization, RunSnapshot, StageRecord, StageStatus,
     _check_prerequisites, _retry_refusal, _retry_remaining, _retry_token,
     _dumps, _gate_pass, _input_links, _loads, _nonblank, _object, _replay, _strings,
     _validate_artifact_records, _validate_outcome, agent_acquisition, publication_manifest,
@@ -30,9 +30,10 @@ from .workflow import REVIEW_RESPONSE
 
 if TYPE_CHECKING:
     from .approval_evidence import ApprovalReview
+    from .remediation import RemediationEligibility
     from .restricted_worker import RestrictedWorker
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 8
 _LOCKED_CONNECTIONS: ContextVar[tuple[tuple[Path, sqlite3.Connection], ...]] = ContextVar(
     "harness_locked_connections", default=(),
 )
@@ -101,6 +102,21 @@ def _verify_completion(
 
         verify_sealed_publication(run, stage, attempt_id, started, check_checkout=check_checkout)
     return actual
+
+
+def _verify_negative_gate(
+    run: RunSnapshot, stage: PlannedStage, started: Mapping[str, object], *, check_checkout: bool = True,
+) -> tuple[str, ...]:
+    from .stage_evidence import quality_defects, resolve_inputs, verify_original_index
+
+    inputs = resolve_inputs(run, stage, GitRevisions(run.project_root), check_checkout=check_checkout)
+    if {name: asdict(item) for name, item in inputs.items()} != started["inputs"]:
+        raise ArtifactError("Quality Gate inputs changed after the attempt started")
+    verify_original_index(run, started["originals"])
+    defects = quality_defects(run, inputs)
+    if not defects:
+        raise ArtifactError("A negative Quality Gate requires verified actionable defects")
+    return defects
 
 
 def _output_revisions(artifacts: Mapping[str, dict]) -> dict[str, str]:
@@ -444,6 +460,7 @@ class RunStore:
             raise RunStateError(f"Cannot use state database {path} (expected schema {SCHEMA_VERSION}): {exc}") from exc
 
     def _validate_database(self, db: sqlite3.Connection) -> tuple:
+        from .approval_evidence import approved_writer_ownership
         from .stage_evidence import verify_sealed_publication
 
         _validate_version(db)
@@ -478,10 +495,16 @@ class RunStore:
         for baseline in {run.baseline for run in snapshots if run.baseline is not None}:
             GitRevisions(self.project_root).verify(baseline)
         for run in snapshots:
+            # Replay historical publications under the authority used to produce them.
+            ownership = approved_writer_ownership(run)
+            if ownership is not None:
+                run = replace(run, ownership=ownership)
             for stage in run.plan:
                 record = run.stages[stage.id]
                 if stage.kind == "agent" and record.status is StageStatus.SUCCEEDED:
                     verify_sealed_publication(run, stage, record.attempt_id, record.evidence, check_checkout=False)
+                if "gate_negative" in record.evidence:
+                    _verify_negative_gate(run, stage, record.evidence, check_checkout=False)
         in_progress = sum(record.status is StageStatus.IN_PROGRESS
                           for run in snapshots for record in run.stages.values())
         if in_progress > 1:
@@ -523,11 +546,13 @@ class RunStore:
         with self._database() as db:
             return self._run(db, run_id)
 
-    def inspect_retry(self, run_id: str) -> RetryEligibility:
-        """Evaluate retry eligibility without opening the original store in SQLite."""
+    @contextmanager
+    def _inspection_database(self, action: str) -> Iterator[sqlite3.Connection]:
+        """Inspect committed state without opening the original store in SQLite."""
         for path, db in _LOCKED_CONNECTIONS.get():
             if path == self.database_path:
-                return _retry_eligibility(self._run(db, run_id), _project_holds(db, self.project_root))
+                yield db
+                return
         try:
             with project_lock(self._directory, create=False) as project:
                 sources = project.sources(self.database_path)
@@ -535,11 +560,26 @@ class RunStore:
                     raise RunStateError(f"Missing state database {self.database_path}")
                 with private_copy(project, sources, self.database_path) as db:
                     self._validate_database(db)
-                    result = _retry_eligibility(self._run(db, run_id), _project_holds(db, self.project_root))
+                    yield db
                 project.verify_sources(sources, self.database_path)
-                return result
         except (OSError, sqlite3.Error, ValueError, KeyError, TypeError, RecursionError) as exc:
-            raise RunStateError(f"Cannot inspect retry in {self.database_path}: {exc}") from exc
+            raise RunStateError(f"Cannot inspect {action} in {self.database_path}: {exc}") from exc
+
+    def inspect_retry(self, run_id: str) -> RetryEligibility:
+        """Evaluate retry eligibility without opening the original store in SQLite."""
+        with self._inspection_database("retry") as db:
+            return _retry_eligibility(self._run(db, run_id), _project_holds(db, self.project_root))
+
+    def inspect_remediation(
+        self, run_id: str, *, changes_by_report: Mapping[str, Mapping[str, str]] | None = None,
+        instructions: str = "",
+    ) -> "RemediationEligibility":
+        """Inspect a proposed correction using operator-supplied paths and operations per defect report."""
+        from .remediation import inspect_remediation
+
+        with self._inspection_database("remediation") as db:
+            return inspect_remediation(self._run(db, run_id), _project_holds(db, self.project_root),
+                                       changes_by_report, instructions)
 
     def authorize_retry(
         self, run_id: str, stage_id: str, *, predecessor: str, operator: str,
@@ -660,7 +700,23 @@ class RunStore:
             if record is None or record.status is not StageStatus.IN_PROGRESS or record.attempt_id != attempt_id:
                 raise RunStateError(f"No matching interrupted attempt for run {run_id}, stage {stage_id}")
             stage = run.require_next_stage(stage_id, StageStatus.IN_PROGRESS)
-            if not stop_run:
+            negative = "gate_negative" in record.evidence
+            if negative and stop_run:
+                raise RunStateError("A verified negative Quality Gate can close only as product failure")
+            status = StageStatus.STOPPED if stop_run else StageStatus.SUCCEEDED
+            failure = FailureKind.TERMINAL if stop_run else None
+            result = {}
+            if negative:
+                try:
+                    _verify_gates(db, run, stage)
+                    _verify_negative_gate(run, stage, record.evidence)
+                except ArtifactError as exc:
+                    raise RunStateError(f"Cannot recover {stage_id!r}: {exc}") from exc
+                if evidence is not None and evidence != {"artifacts": {}}:
+                    raise RunStateError("Negative Quality Gate recovery cannot activate artifacts")
+                status = StageStatus.FAILED
+                failure = FailureKind.PRODUCT
+            elif not stop_run:
                 try:
                     _verify_gates(db, run, stage)
                     agent = stage.kind == "agent"
@@ -680,15 +736,12 @@ class RunStore:
                         result["execution"] = checkpoint["execution"]
                 except ValueError as exc:
                     raise RunStateError(f"Cannot recover {stage_id!r}: {exc}") from exc
-            else:
-                result = {}
             with db:
                 if stop_run and stage.kind == "agent":
                     _append(db, run, RecordKind.HOLD, stage_id, attempt_id=attempt_id,
                             payload={"reason": "External effects remain unverified after interruption"})
                 _append(db, run, RecordKind.OUTCOME, stage_id, attempt_id=attempt_id, payload={
-                    "status": StageStatus.STOPPED if stop_run else StageStatus.SUCCEEDED,
-                    "evidence": result, "resolution": resolution, "failure_kind": "terminal" if stop_run else None,
+                    "status": status, "evidence": result, "resolution": resolution, "failure_kind": failure,
                 })
                 return _verified_transition(db, run, complete=True)
 
@@ -841,7 +894,7 @@ class RunExecution:
 
     def record_approval(
         self, stage_id: str, *, approved: bool, operator: str, review_id: str,
-    ) -> dict[str, str]:
+    ) -> dict[str, object]:
         """Record or reconcile a decision under the project lock."""
         from .approval_evidence import receipt_content, receipt_outputs
         from .stage_evidence import retain_inputs, verify_original_index
@@ -862,12 +915,14 @@ class RunExecution:
             raise RunStateError(f"Approval {stage_id!r} review has changed. Inspect and review it again")
 
         inputs = {name: asdict(item) for name, item in review.inputs.items()}
-        decision = {
+        decision: dict[str, object] = {
             "decision": "approve" if approved else "reject",
             "operator": operator,
             "review_id": review_id,
             "recorded_at": datetime.now(timezone.utc).isoformat(),
         }
+        if review.ownership is not None:
+            decision["ownership"] = review.ownership
         record = run.stages[stage_id]
         pending = record.evidence.get("pending_approval")
         if pending is not None and (
@@ -879,7 +934,7 @@ class RunExecution:
         receipt_id = pending["receipt_id"] if pending is not None else uuid4().hex
         originals = {name: asdict(item) for name, item in retain_inputs(run, review.inputs).items()}
         if approved:
-            content = receipt_content(run.id, stage_id, review_id, inputs, operator)
+            content = receipt_content(run.id, stage_id, review_id, inputs, operator, review.ownership)
             paths, artifacts = receipt_outputs(run, stage, receipt_id, content, fresh=pending is None)
             if pending is None:
                 pending = {"approval": decision, "inputs": inputs, "artifacts": artifacts, "receipt": content,
@@ -922,6 +977,21 @@ class RunExecution:
         if stage is None or stage.kind != "deterministic_gate" or self._finished or "gate_pass" in self._evidence:
             raise RunStateError("This execution has no unrecorded deterministic gate result")
         self._seal(RecordKind.GATE_PASS, revisions, None, published or {})
+
+    @property
+    def has_negative_gate(self) -> bool:
+        return "gate_negative" in self._evidence
+
+    def _record_gate_negative(self) -> None:
+        stage = self._stage
+        if (stage is None or stage.id != "quality-gate" or stage.kind != "deterministic_gate"
+                or self._finished or self.has_negative_gate):
+            raise RunStateError("This execution has no unrecorded Quality Gate verdict")
+        self.verify_gates(stage)
+        _verify_negative_gate(self.snapshot, stage, self._evidence)
+        self._write_checkpoint(RecordKind.GATE_NEGATIVE, {
+            "version": GATE_PASS_VERSION, "inputs": self._evidence["inputs"], "links": self._evidence["links"],
+        })
 
     def _dispatch_agent(self, adapter, request: ExecutionRequest):
         stage, attempt = self._stage, self._attempt_id
@@ -1088,6 +1158,11 @@ class RunExecution:
                 raise RunStateError("Outcome differs from the observed adapter result")
             if observed is not None and "observation" not in self._phases[Phase.WORKER_COMPLETION]:
                 self._observe_phase(Phase.WORKER_COMPLETION, Fact.ADAPTER_RESULT, observed)
+        if self.has_negative_gate:
+            if status is not StageStatus.FAILED:
+                raise ArtifactError("A negative Quality Gate can close only as product failure")
+            self.verify_gates(stage)
+            _verify_negative_gate(self.snapshot, stage, self._evidence)
         if status is StageStatus.SUCCEEDED:
             assert self._attempt_id is not None
             self.verify_gates(stage)
@@ -1133,8 +1208,10 @@ class RunExecution:
         assert stage is not None and attempt_id is not None
         failure = None
         if status is not StageStatus.SUCCEEDED:
-            failure = (effect_evidence.failure_kind(self._phases, evidence)
-                       if stage.kind == "agent" else FailureKind.TERMINAL)
+            if stage.kind == "agent":
+                failure = effect_evidence.failure_kind(self._phases, evidence)
+            else:
+                failure = FailureKind.PRODUCT if self.has_negative_gate else FailureKind.TERMINAL
         try:
             with self._db:
                 if (stage.kind == "agent" and status is not StageStatus.SUCCEEDED

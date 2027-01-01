@@ -21,6 +21,7 @@ from harness.opencode import OpenCodeAdapter
 from harness.orchestration import AdvanceStatus, SequentialOrchestrator
 from harness.reviewer import MalformedReviewResponse
 from harness.run_state import RunExecution, RunStateError, RunStore, StageStatus
+from harness.stage_evidence import REPORT_FINDINGS, report_template
 from harness.workflow import REVIEW_RESPONSE, REVIEW_STAGES, load_workflow
 
 from .state_fixtures import (
@@ -81,7 +82,8 @@ class ReviewerPublicationTests(unittest.TestCase):
                 extension = "json" if artifact.endswith("-result") or artifact == "test-results" else "md"
                 mapping[artifact] = files(f"records/{artifact}.{extension}")
         if quality:
-            reports = ("test-results", *(f"{name}-result" for name in names))
+            results = ("test-results", *(f"{name}-result" for name in names))
+            reports = tuple(artifact for result in results for artifact in (result, REPORT_FINDINGS[result]))
             stages.append(stage("quality-gate", "deterministic_gate", inputs=("integrated-revision", *reports),
                                 outputs=("quality-gate-evidence",), dependencies=("testing", *names)))
             mapping["quality-gate-evidence"] = files("records/quality.json")
@@ -121,12 +123,11 @@ class ReviewerPublicationTests(unittest.TestCase):
             self.assertNotIn(run.artifact_mapping[artifact]["paths"][0], request.prompt)
         response = message["review_response"]
         self.assertEqual(response.keys(), {findings, result})
-        self.assertEqual(response[result], {
-            "artifact_id": result, "stage_id": name, "attempt_id": record.attempt_id,
-            "revision": self.baseline, "passed": False,
-        })
+        self.assertEqual(response[result], report_template(
+            result, name, record.attempt_id, self.baseline, run_id=run.id, iteration=0,
+        ))
         response[findings] = FINDINGS
-        response[result]["passed"] = passed
+        response[result].update(passed=passed, disposition="pass" if passed else "actionable-defect")
         return ExecutionResult(ExecutionStatus.SUCCESS, 0.1, text=alter(response))
 
     def qa_response(self, run, request):
@@ -138,7 +139,7 @@ class ReviewerPublicationTests(unittest.TestCase):
         self.assertEqual(report["template"]["attempt_id"], self.store.inspect(run.id).stages["testing"].attempt_id)
         for name in ("test-results", "defect-reports"):
             path = staged_file(request, name)
-            path.write_text(json.dumps({**report["template"], "passed": True}) if name == "test-results" else "None")
+            path.write_text(json.dumps({**report["template"], "passed": True, "disposition": "pass"}) if name == "test-results" else "None")
         return ExecutionResult(ExecutionStatus.SUCCESS, 0.1, text="QA summary")
 
     def test_all_reviewer_roles_publish_and_quality_uses_their_results_with_qa(self):
@@ -155,8 +156,8 @@ class ReviewerPublicationTests(unittest.TestCase):
             findings, result = f"{name}-findings", f"{name}-result"
             self.assertEqual(self.output(run, findings).read_text(), FINDINGS)
             self.assertEqual(json.loads(self.output(run, result).read_text()), {
-                "artifact_id": result, "stage_id": name, "attempt_id": outcome.attempt_id,
-                "revision": self.baseline, "passed": True,
+                **report_template(result, name, outcome.attempt_id, self.baseline, run_id=run.id, iteration=0),
+                "passed": True, "disposition": "pass",
             })
         gate = self.runner.advance(run.id)
         self.assertEqual((gate.status, gate.stage_id), (AdvanceStatus.COMPLETED, "quality-gate"), gate)
@@ -170,7 +171,10 @@ class ReviewerPublicationTests(unittest.TestCase):
                 "fenced": lambda data: f"```json\n{json.dumps(data)}\n```",
                 "array": lambda data: json.dumps([data]),
                 "duplicate artifact": lambda data: json.dumps(data)[:-1] + f', "{findings}": "again"}}',
-                "duplicate field": lambda data: json.dumps(data)[:-2] + ', "passed": true}}',
+                "duplicate true then false": lambda data: json.dumps(data)[:-2] + ', "passed": false}}',
+                "duplicate false then true": lambda data: json.dumps({
+                    **data, result: {**data[result], "passed": False, "disposition": "actionable-defect"},
+                })[:-2] + ', "passed": true}}',
                 "missing artifact": lambda data: json.dumps({result: data[result]}),
                 "foreign artifact": lambda data: json.dumps({**data, "test-results": data[result]}),
                 "blank findings": lambda data: json.dumps({**data, findings: " \n"}),
@@ -180,7 +184,8 @@ class ReviewerPublicationTests(unittest.TestCase):
                 "missing field": lambda data: json.dumps({**data, result: {"passed": True}}),
             }
             for key, value in {"artifact_id": "test-results", "stage_id": "testing", "attempt_id": "past",
-                               "revision": "0" * 40, "passed": 1, "path": "../source.py"}.items():
+                               "revision": "0" * 40, "passed": 1, "path": "../source.py", "version": 2,
+                               "run_id": "other", "iteration": 1, "findings_artifact_id": "other"}.items():
                 malformed[key] = lambda data, key=key, value=value: json.dumps({
                     **data, result: {**data[result], key: value},
                 })
@@ -572,8 +577,8 @@ class ReviewerPublicationTests(unittest.TestCase):
                     else:
                         self.assertFalse(self.output(run, result).exists())
                         self.output(run, result).write_text(json.dumps({
-                            "artifact_id": result, "stage_id": name, "attempt_id": outcome.attempt_id,
-                            "revision": self.baseline, "passed": True,
+                            **report_template(result, name, outcome.attempt_id, self.baseline, run_id=run.id, iteration=0),
+                            "passed": True, "disposition": "pass",
                         }))
                         with self.assertRaisesRegex(RunStateError, "effect evidence"):
                             recover(capture())
@@ -613,7 +618,7 @@ class ReviewerPublicationTests(unittest.TestCase):
                 original = path.read_bytes()
                 if member == "result":
                     report = json.loads(original)
-                    report["passed"] = not passed
+                    report.update(passed=not passed, disposition="actionable-defect" if passed else "pass")
                     replacement = (json.dumps(report) + "\n").encode()
                 else:
                     replacement = b"Unverified fixture findings"

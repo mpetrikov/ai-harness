@@ -11,7 +11,7 @@ from .artifacts import (
     ArtifactError, ArtifactEvidence, GitRevisions, require_artifact_destination, require_untracked_artifact_storage,
 )
 from .attempt_artifacts import inspect_path, receipt_directory, validate_templates
-from .run_state import PlannedStage, RunSnapshot
+from .run_state import PlannedStage, RunSnapshot, StageStatus
 from .stage_evidence import artifact_binding, resolve_inputs
 
 
@@ -21,12 +21,22 @@ class ApprovalReview:
     stage_id: str
     review_id: str
     inputs: dict[str, ArtifactEvidence]
+    ownership: dict | None = None
     stale_reason: str | None = None
-    pending_decision: dict[str, str] | None = None
+    pending_decision: dict[str, object] | None = None
 
 
-def review_id(run_id: str, stage_id: str, inputs: Mapping[str, object]) -> str:
+def approved_writer_ownership(run: RunSnapshot) -> dict | None:
+    record = run.stages.get("architecture-approval")
+    if record is not None and record.status is StageStatus.SUCCEEDED:
+        return record.evidence["approval"]["ownership"]
+    return None
+
+
+def review_id(run_id: str, stage_id: str, inputs: Mapping[str, object], ownership: dict | None = None) -> str:
     content = {"run_id": run_id, "stage_id": stage_id, "inputs": inputs}
+    if ownership is not None:
+        content["ownership"] = ownership
     return sha256(json.dumps(content, sort_keys=True).encode()).hexdigest()
 
 
@@ -46,17 +56,22 @@ def build_review(run: RunSnapshot, stage: PlannedStage) -> ApprovalReview:
             or quality.evidence.get("artifacts", {}).get("quality-gate-evidence") != asdict(inputs["quality-gate-evidence"])
         ):
             raise ArtifactError("Release approval requires quality evidence for the integrated revision")
-    identity = review_id(run.id, stage.id, {name: asdict(item) for name, item in inputs.items()})
-    return ApprovalReview(run.id, stage.id, identity, inputs)
+    ownership = run.ownership if stage.id == "architecture-approval" else None
+    identity = review_id(run.id, stage.id, {name: asdict(item) for name, item in inputs.items()}, ownership)
+    return ApprovalReview(run.id, stage.id, identity, inputs, ownership=ownership)
 
 
 def receipt_content(
     run_id: str, stage_id: str, identity: str, inputs: Mapping[str, object], operator: str,
+    ownership: dict | None = None,
 ) -> str:
-    return json.dumps({
+    content = {
         "run_id": run_id, "stage_id": stage_id, "review_id": identity, "inputs": inputs,
         "decision": "approve", "operator": operator,
-    }, indent=2, sort_keys=True) + "\n"
+    }
+    if ownership is not None:
+        content["ownership"] = ownership
+    return json.dumps(content, indent=2, sort_keys=True) + "\n"
 
 
 def receipt_outputs(

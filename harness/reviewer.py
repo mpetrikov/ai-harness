@@ -7,17 +7,19 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from .artifacts import ArtifactError, ArtifactEvidence, publish_new_file
-from .stage_evidence import report_template
+from .stage_evidence import report_template, strict_report_json, validate_report_pair
 
 if TYPE_CHECKING:
     from .run_state import PlannedStage, RunSnapshot
 
 
-def response_template(stage_id: str, attempt_id: str, revision: str) -> dict[str, str | dict]:
+def response_template(
+    stage_id: str, attempt_id: str, revision: str, *, run_id: str, iteration: int,
+) -> dict[str, str | dict]:
     result = f"{stage_id}-result"
     return {
         f"{stage_id}-findings": "Nonempty Markdown findings, including blockers or scope limits",
-        result: report_template(result, stage_id, attempt_id, revision),
+        result: report_template(result, stage_id, attempt_id, revision, run_id=run_id, iteration=iteration),
     }
 
 
@@ -25,35 +27,24 @@ class MalformedReviewResponse(ArtifactError):
     """Invalid reviewer output detected before the first publication write."""
 
 
-def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
-    result = {}
-    for key, value in pairs:
-        if key in result:
-            raise MalformedReviewResponse("Reviewer response contains a duplicate JSON key")
-        result[key] = value
-    return result
-
-
-def review_response_bytes(text: str, stage_id: str, attempt_id: str, revision: str) -> dict[str, bytes]:
-    try:
-        response = json.loads(text, object_pairs_hook=_unique_object)
-    except (ValueError, RecursionError) as exc:
-        raise MalformedReviewResponse("Reviewer response must be one JSON object with unique keys") from exc
+def review_response_bytes(
+    text: str, stage_id: str, attempt_id: str, revision: str, *, run_id: str, iteration: int,
+) -> dict[str, bytes]:
     findings_id, result_id = f"{stage_id}-findings", f"{stage_id}-result"
-    if not isinstance(response, dict) or response.keys() != {findings_id, result_id}:
-        raise MalformedReviewResponse("Reviewer response must contain exactly the stage's findings and result artifacts")
-    findings, report = response[findings_id], response[result_id]
-    if not isinstance(findings, str) or not findings.strip() or "\0" in findings:
-        raise MalformedReviewResponse("Reviewer findings must be nonempty Markdown text")
-    expected = report_template(result_id, stage_id, attempt_id, revision)
-    if not isinstance(report, dict) or report.keys() != expected.keys() or type(report["passed"]) is not bool:
-        raise MalformedReviewResponse("Reviewer result must match the report schema and include a boolean passed")
-    if any(report[field] != value for field, value in expected.items() if field != "passed"):
-        raise MalformedReviewResponse("Reviewer result has a mismatched artifact, stage, attempt or revision")
     try:
-        return {findings_id: findings.encode("utf-8"), result_id: (json.dumps(report) + "\n").encode("utf-8")}
-    except UnicodeError as exc:
-        raise MalformedReviewResponse("Reviewer findings must be valid UTF-8 text") from exc
+        response = strict_report_json(text)
+        if not isinstance(response, dict) or response.keys() != {findings_id, result_id}:
+            raise ArtifactError("Reviewer response must contain exactly the stage's findings and result artifacts")
+        findings, report = response[findings_id], response[result_id]
+        if not isinstance(findings, str):
+            raise ArtifactError("Reviewer findings must be nonempty Markdown text")
+        content = findings.encode("utf-8")
+        validate_report_pair(
+            report, content, result_id, stage_id, attempt_id, revision, run_id=run_id, iteration=iteration,
+        )
+        return {findings_id: content, result_id: (json.dumps(report) + "\n").encode("utf-8")}
+    except (ArtifactError, UnicodeError) as exc:
+        raise MalformedReviewResponse(str(exc)) from exc
 
 
 def publish_review_response(
@@ -62,7 +53,7 @@ def publish_review_response(
 ) -> dict[str, ArtifactEvidence]:
     revision = inputs["integrated-revision"].revision
     assert revision is not None
-    contents = review_response_bytes(text, stage.id, attempt_id, revision)
+    contents = review_response_bytes(text, stage.id, attempt_id, revision, run_id=run.id, iteration=run.iteration)
     published = {}
     for name, content in contents.items():
         [path] = paths[name]
@@ -74,7 +65,9 @@ def publish_review_response(
 
 def verify_review_publication(stage: "PlannedStage", attempt_id: str, started: Mapping, seal: Mapping) -> None:
     revision = started["inputs"]["integrated-revision"]["revision"]
-    contents = review_response_bytes(seal["execution"]["text"], stage.id, attempt_id, revision)
+    contents = review_response_bytes(
+        seal["execution"]["text"], stage.id, attempt_id, revision, run_id=seal["run_id"], iteration=seal["iteration"],
+    )
     for name, content in contents.items():
         [path] = started["destinations"][name]
         if seal["artifacts"][name]["files"] != {path: sha256(content).hexdigest()}:

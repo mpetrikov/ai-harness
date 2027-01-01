@@ -14,6 +14,7 @@ from harness.attempt_artifacts import attempt_directory, canonical_path, receipt
 from harness.checks import SDLC_CHECKS
 from harness.execution import ExecutionResult, ExecutionStatus
 from harness.orchestration import AdvanceStatus, CheckResult, SequentialOrchestrator, decide_approval, inspect_approval
+from harness.stage_evidence import report_template
 from harness.run_state import RunExecution, RunStateError, RunStore, StageStatus
 
 from .state_fixtures import component_run, git, init_git, offline_workers, replace_record, staged_file
@@ -366,18 +367,23 @@ class AttemptArtifactTests(unittest.TestCase):
         revision = init_git(self.root)
         run = component_run(self, self.store, (
             stage("integration", "deterministic_gate", inputs=("source-baseline",), outputs=("integrated-revision",)),
-            stage("testing", inputs=("integrated-revision",), outputs=("test-results",), dependencies=("integration",)),
+            stage("testing", inputs=("integrated-revision",), outputs=("test-results", "defect-reports"),
+                  dependencies=("integration",)),
         ), {"source-baseline": {"kind": "revision"}, "integrated-revision": {"kind": "revision"},
-            "test-results": files("records/qa.json")})
+            "test-results": files("records/qa.json"), "defect-reports": files("records/qa.md")})
         runner = SequentialOrchestrator(self.store, self.adapter, checks=SDLC_CHECKS)
         self.assertIs(runner.advance(run.id).status, AdvanceStatus.COMPLETED)
         with self.store.execution(run.id) as execution:
             attempt = execution.start("testing")
         record = self.store.inspect(run.id).stages["testing"]
         [destination] = record.evidence["destinations"]["test-results"]
-        content = json.dumps({"artifact_id": "test-results", "attempt_id": attempt, "stage_id": "testing",
-                              "revision": revision, "passed": True}).encode()
+        content = json.dumps({
+            **report_template("test-results", "testing", attempt, revision, run_id=run.id, iteration=0),
+            "passed": True, "disposition": "pass",
+        }).encode()
         publish_new_file(self.root, Path(destination), content)
+        [findings] = record.evidence["destinations"]["defect-reports"]
+        publish_new_file(self.root, Path(findings), b"No defects")
         with self.assertRaisesRegex(RunStateError, "effect evidence"):
             self.store.resolve_interrupted(run.id, "testing", attempt_id=attempt, operator="fixture",
                                            prior_work_stopped=True)

@@ -25,7 +25,7 @@ from .run_state import (
     operator_identity,
     review_approval,
 )
-from .stage_evidence import REPORTS, artifact_binding, report_template
+from .stage_evidence import REPORTS, REPORT_DECISION_INSTRUCTIONS, artifact_binding, report_template
 from .workflow import REVIEW_RESPONSE, SDLC_CONTRACT
 
 
@@ -67,6 +67,7 @@ class CheckResult:
     diagnostics: str = ""
     revisions: Mapping[str, str] = field(default_factory=dict)
     published: Mapping[str, ArtifactEvidence] = field(default_factory=dict)
+    product_defects: tuple[str, ...] = ()
 
 
 CheckHandler = Callable[[CheckContext], CheckResult]
@@ -154,6 +155,7 @@ class SequentialOrchestrator:
         revisions: Mapping[str, str] = {}
         diagnostics = ""
         published: Mapping[str, ArtifactEvidence] = {}
+        product_defects: tuple[str, ...] = ()
         try:
             if handler is not None:
                 result = handler(CheckContext(run, attempt_id, inputs, paths))
@@ -162,12 +164,14 @@ class SequentialOrchestrator:
                     or not isinstance(result.diagnostics, str)
                     or not isinstance(result.revisions, Mapping) or not isinstance(result.published, Mapping)
                     or (result.passed is False and (result.revisions or result.published))
+                    or (result.product_defects and (result.passed or stage.id != "quality-gate"))
                 ):
                     raise ArtifactError("Invalid deterministic check result")
                 status = AdvanceStatus.COMPLETED if result.passed is True else AdvanceStatus.FAILED
                 diagnostics = result.diagnostics
                 revisions = result.revisions
                 published = result.published
+                product_defects = result.product_defects
             else:
                 assert stage.role is not None
                 request = ExecutionRequest(
@@ -205,11 +209,13 @@ class SequentialOrchestrator:
             try:
                 if status is AdvanceStatus.COMPLETED and handler is not None:
                     execution._record_gate_pass(revisions, published)
+                if product_defects:
+                    execution._record_gate_negative()
                 if status is AdvanceStatus.COMPLETED and stage.kind == "agent" and not execution.has_publication:
                     execution._seal_agent()
                 execution.finish(persisted, evidence)
             except ArtifactError as exc:
-                if execution.has_publication:
+                if execution.has_publication or execution.has_negative_gate:
                     return AdvanceResult(AdvanceStatus.INTERRUPTED, stage.id, attempt_id, str(exc))
                 status = AdvanceStatus.BLOCKED
                 diagnostics = "\n".join(filter(None, (diagnostics, str(exc))))
@@ -237,7 +243,7 @@ def inspect_approval(store: RunStore, run_id: str, stage_id: str) -> ApprovalRev
 
 def decide_approval(
     store: RunStore, run_id: str, stage_id: str, *, approved: bool, review_id: str,
-) -> dict[str, str]:
+) -> dict[str, object]:
     with store.execution(run_id) as execution:
         return execution.record_approval(
             stage_id, approved=approved, operator=operator_identity(), review_id=review_id,
@@ -258,13 +264,14 @@ def _prompt(
     if stage.output_contract == REVIEW_RESPONSE:
         revision = inputs["integrated-revision"].revision
         assert revision is not None
-        data["review_response"] = response_template(stage.id, attempt_id, revision)
+        data["review_response"] = response_template(stage.id, attempt_id, revision, run_id=run.id, iteration=run.iteration)
         return (
             "Perform only the named SDLC review. Read the original inputs and use the recorded revision. "
             "Use read-only inspection. Return exactly one JSON object as your entire response, using the "
             "two artifact IDs in review_response as its keys. Replace the findings value with nonempty "
-            "Markdown, including any blockers or limits. Preserve the result identity fields and set passed "
-            "to the JSON boolean true only if the review passed. Harness publishes both files. "
+            "Markdown, including any blockers or limits. Preserve the result identity fields. "
+            + REPORT_DECISION_INSTRUCTIONS
+            + "Harness publishes both files. "
             "Do not write files, include destination paths, approve gates, or start a later stage.\n\n"
             + json.dumps(data, ensure_ascii=False, indent=2)
         )
@@ -291,13 +298,16 @@ def _prompt(
         revision = inputs["integrated-revision"].revision
         assert revision is not None
         data["json_reports"] = [
-            {"path": generated[name][0], "template": report_template(name, stage.id, attempt_id, revision)}
+            {"path": generated[name][0], "template": report_template(
+                name, stage.id, attempt_id, revision, run_id=run.id, iteration=run.iteration,
+            )}
             for name in sorted(report_names)
         ]
         report_instructions = (
             "For each entry in json_reports, write its template as a JSON object at the given path. "
-            "Keep the identity fields exactly as supplied. Set passed to the JSON boolean true "
-            "if the check passed or false if it failed. "
+            "Keep the identity fields exactly as supplied. Write nonempty findings at the path "
+            "listed for findings_artifact_id in expected_file_outputs. "
+            + REPORT_DECISION_INSTRUCTIONS
         )
     return (
         "Perform only the named SDLC stage in this project. Read the original inputs at the listed "

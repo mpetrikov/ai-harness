@@ -192,13 +192,17 @@ def _validate_approval_evidence(run_id: str, stage: PlannedStage, evidence: dict
     from .approval_evidence import receipt_content, review_id
 
     inputs = _validate_artifact_records(evidence["inputs"], stage.required_artifacts)
-    approval = _shape(evidence["approval"], "decision", "operator", "recorded_at", "review_id")
+    fields = ("decision", "operator", "recorded_at", "review_id")
+    if stage.id == "architecture-approval":
+        fields += ("ownership",)
+    approval = _shape(evidence["approval"], *fields)
+    ownership = _object(approval["ownership"]) if stage.id == "architecture-approval" else None
     if (
         approval.get("decision") != decision
         or not _nonblank(approval.get("operator"))
         or not isinstance(approval.get("recorded_at"), str)
         or datetime.fromisoformat(approval["recorded_at"]).tzinfo is None
-        or approval.get("review_id") != review_id(run_id, stage.id, inputs)
+        or approval.get("review_id") != review_id(run_id, stage.id, inputs, ownership)
     ):
         raise ValueError("invalid approval decision")
     artifacts = _validate_artifact_records(evidence["artifacts"], stage.outputs if decision == "approve" else ())
@@ -207,7 +211,7 @@ def _validate_approval_evidence(run_id: str, stage: PlannedStage, evidence: dict
         if any(not Path(path).is_relative_to(directory)
                for item in artifacts.values() for path in item["files"]):
             raise ValueError("receipt evidence differs from its reserved directory")
-        content = receipt_content(run_id, stage.id, approval["review_id"], inputs, approval["operator"])
+        content = receipt_content(run_id, stage.id, approval["review_id"], inputs, approval["operator"], ownership)
         digest = sha256(content.encode()).hexdigest()
         if any(artifact["kind"] != "files" or set(artifact["files"].values()) != {digest}
                for artifact in artifacts.values()):
@@ -250,7 +254,8 @@ def _validate_approval_record(run_id: str, stage: PlannedStage, record: StageRec
             raise ValueError("invalid pending approval")
         _validate_approval_evidence(run_id, stage, pending, "approve")
         approval = pending["approval"]
-        receipt = receipt_content(run_id, stage.id, approval["review_id"], pending["inputs"], approval["operator"])
+        receipt = receipt_content(run_id, stage.id, approval["review_id"], pending["inputs"], approval["operator"],
+                                  approval.get("ownership"))
         if pending["receipt"] != receipt:
             raise ValueError("pending approval receipt differs from its decision")
 
@@ -742,7 +747,8 @@ def _replay(
                 if (not _nonblank(resolution["operator"]) or resolution["prior_work_stopped"] is not True
                         or not _recorded_at(resolution["recorded_at"])):
                     raise ValueError("invalid interruption resolution")
-                if status not in (StageStatus.SUCCEEDED, StageStatus.STOPPED):
+                if (status not in (StageStatus.SUCCEEDED, StageStatus.STOPPED)
+                        and not (status is StageStatus.FAILED and "gate_negative" in evidence)):
                     raise ValueError("interruption resolution conflicts with the attempt outcome")
             failure_kind = payload["failure_kind"]
             phases = evidence.get("phases", {})

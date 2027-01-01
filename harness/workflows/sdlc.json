@@ -185,10 +185,12 @@
       "applies_when_any": [],
       "dependencies": ["integration", "testing", "code-review"],
       "conditional_dependencies": {
-        "design-review": ["design-review-result"],
-        "security-review": ["security-review-result"]
+        "design-review": ["design-review-result", "design-review-findings"],
+        "security-review": ["security-review-result", "security-review-findings"]
       },
-      "required_artifacts": ["integrated-revision", "test-results", "code-review-result"],
+      "required_artifacts": [
+        "integrated-revision", "test-results", "defect-reports", "code-review-result", "code-review-findings"
+      ],
       "outputs": ["quality-gate-evidence"],
       "modifies_source": false
     },

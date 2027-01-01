@@ -7,7 +7,13 @@ from .artifacts import (
     ArtifactError, ArtifactEvidence, GitRevisions, publish_new_file,
 )
 from .orchestration import CheckContext, CheckHandler, CheckResult
-from .stage_evidence import REPORTS, artifact_binding, saved_report_passed
+from .stage_evidence import REPORTS, artifact_binding, quality_defects
+
+
+def integration_diff(git: GitRevisions, baseline: str, revision: str) -> bytes:
+    patch = git.tree_diff(baseline, revision)
+    header = f"Baseline: {baseline}\nCandidate: {revision}\n\n".encode("ascii")
+    return header + (patch or b"No committed tree differences.\n")
 
 
 def _integration(context: CheckContext) -> CheckResult:
@@ -54,29 +60,18 @@ def _integration(context: CheckContext) -> CheckResult:
             raise ArtifactError("Bind code-review-diff to one new, Git-ignored file")
         [path] = paths
         relative = path.relative_to(context.project_root)
-        patch = git.tree_diff(baseline, revision)
-        header = f"Baseline: {baseline}\nCandidate: {revision}\n\n".encode("ascii")
-        content = header + (patch or b"No committed tree differences.\n")
+        content = integration_diff(git, baseline, revision)
         publish_new_file(context.project_root, relative, content)
         published[diff_id] = ArtifactEvidence("files", files={relative.as_posix(): sha256(content).hexdigest()})
     return CheckResult(True, revisions={"integrated-revision": revision}, published=published)
 
 
 def _quality_gate(context: CheckContext) -> CheckResult:
-    evidence = context.inputs.get("integrated-revision")
-    if evidence is None or evidence.revision is None:
-        raise ArtifactError("Quality verification requires integrated revision evidence")
-    revision = evidence.revision
-    required = {"test-results", "code-review-result"}
-    applicable = required | {
-        artifact for stage in context.run.plan for artifact in stage.outputs if artifact in REPORTS
-    }
-    for name in sorted(applicable):
-        result = context.inputs.get(name)
-        if result is None:
-            raise ArtifactError(f"Quality verification requires report {name!r}")
-        if not saved_report_passed(context.run, name, result, revision):
-            return CheckResult(False, f"{name} does not confirm a pass for the integrated revision")
+    defects = quality_defects(context.run, context.inputs)
+    if defects:
+        return CheckResult(False, f"Actionable defects reported by: {', '.join(defects)}", product_defects=defects)
+    revision = context.inputs["integrated-revision"].revision
+    applicable = REPORTS.intersection(context.inputs)
     paths = context.output_paths.get("quality-gate-evidence", ())
     if len(paths) != 1:
         raise ArtifactError("Bind quality-gate-evidence to one output file")
